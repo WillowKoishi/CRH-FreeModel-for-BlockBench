@@ -515,8 +515,9 @@
         visit(node);
         if (node instanceof Group) node.children.forEach(c => walk(c, visit));
     }
-    // Each native group is a placed block. The definition key, not the display
-    // name or a geometry hash, decides which placements share editable content.
+    // Each native group is a placed block. The definition key decides which
+    // placements share editable content, with one root part and zero or more
+    // read-only reused instances (`reused: true`).
     const metaOf = g => JSON.parse(g.hexie_part);
     function definition(g) {
         try { return metaOf(g).definition || g.uuid; } catch { return g.uuid; }
@@ -527,6 +528,34 @@
     function family(group) {
         const id = definition(group);
         return parts().filter(g => definition(g) === id);
+    }
+    function isExplicitReused(g) {
+        try { return metaOf(g).reused === true; } catch { return false; }
+    }
+    function rootOf(group) {
+        if (!group) return null;
+        const members = family(group);
+        return members.find(m => !isExplicitReused(m)) || members[0] || group;
+    }
+    function isReused(group) {
+        if (!group) return false;
+        if (isExplicitReused(group)) return true;
+        const root = rootOf(group);
+        return !!root && root !== group;
+    }
+    function reusedOf(group) {
+        const root = rootOf(group);
+        return root ? family(root).filter(m => m !== root) : [];
+    }
+    function setLocked(group, locked) {
+        walk(group, el => {
+            if (el !== group) el.locked = locked;
+        });
+    }
+    function syncLocks() {
+        for (const g of parts()) {
+            if (isReused(g)) setLocked(g, true);
+        }
     }
     // 0.1/0.2 examples stored a different coordinate suffix on every group.
     // Collapse visually identical legacy entries only in the list. Linking is
@@ -548,6 +577,7 @@
             checkModel(node);
             const copy = {...node.getSaveCopy()};
             delete copy.uuid;
+            delete copy.locked;
             for (const k of ['origin','from','to']) {
                 if (copy[k]) copy[k] = sub(copy[k],group.origin).map(n=>+n.toFixed(6));
             }
@@ -569,15 +599,18 @@
         check(row.legacy && members.length>1,'没有找到相同的旧版零件');
         const definition = guid();
         editProperties('关联旧版零件',members,()=>{
-            for (const g of members) write(g,{...read(g),definition,label:row.name});
+            members.forEach((g,i) => {
+                write(g,{...read(g),definition,label:row.name,reused:i>0});
+                if (i>0) setLocked(g,true);
+            });
         });
-        Blockbench.showQuickMessage('已关联 '+members.length+' 件「'+row.name+'」 · Ctrl+Z 可撤销');
+        Blockbench.showQuickMessage('已关联 '+members.length+' 件「'+row.name+'」（1 根零件 + '+(members.length-1)+' 复用件）· Ctrl+Z 可撤销');
     }
     function write(group, s) {
         group.hexie_part = JSON.stringify(s);
     }
     function identify(group, s = defaults) {
-        write(group,{...s, definition:guid(), label:group.name});
+        write(group,{...s, definition:guid(), label:group.name, reused:false});
     }
     function instanceName(group, index) {
         const label = labelOf(group);
@@ -618,6 +651,7 @@
         }
     }
     function setAnchor(group, xyz) {
+        check(!isReused(group),'复用零件不可调整基准，请在下栏选择对应根零件');
         const entries = anchorChanges(group,xyz);
         validateTargets(entries);
         change('调整随心导基准格',entries.map(e=>e.group),() => {
@@ -674,35 +708,41 @@
     }
     function separate(group, textures) {
         const name = labelOf(group)+' 副本';
-        identify(group,read(group));
+        identify(group,{...read(group),reused:false});
         group.name = name;
         group.createUniqueName?.();
-        write(group,{...read(group),label:group.name});
+        write(group,{...read(group),label:group.name,reused:false});
         uniqueTextures(group,textures);
+        setLocked(group,false);
     }
     function detach(group) {
-        check(family(group).length>1,'当前已是独立零件');
-        change('使实例独立',[group],(_,textures) => {
+        check(isReused(group),'当前已是注册根零件');
+        change('使复用实例独立为根零件',[group],(_,textures) => {
             separate(group,textures);
             return group;
         });
     }
     function placeCopies(source,targets,q,half,independent = false) {
-        checkPose(source,q,half);
+        const root = rootOf(source);
+        checkPose(root,q,half);
         validateTargets(targets.map(xyz => ({xyz})));
-        const id = definition(source), label = labelOf(source);
-        const firstIndex = family(source).length;
-        change(independent ? '创建独立零件副本' : '放置关联实例',[source],(remember,textures) => {
+        const id = definition(root), label = labelOf(root);
+        const firstIndex = family(root).length;
+        const touched = source === root ? [root] : [root,source];
+        change(independent ? '创建独立根零件副本' : '放置复用实例',touched,(remember,textures) => {
             let group;
-            // Persist the key even when placing a legacy, previously unlinked part.
-            write(source,{...read(source),definition:id,label});
+            // Persist the key and root marker even when placing a legacy part.
+            write(root,{...read(root),definition:id,label,reused:false});
             for (const [index,xyz] of targets.entries()) {
                 group = source.duplicate();
                 walk(group,remember);
-                write(group,read(source));
+                write(group,{...read(source),definition:id,label,reused:!independent});
                 transform(group,xyz,q,half,read(source).open);
                 if (independent) separate(group,textures);
-                else instanceName(group,firstIndex+index);
+                else {
+                    instanceName(group,firstIndex+index);
+                    setLocked(group,true);
+                }
             }
             return group;
         });
@@ -719,17 +759,19 @@
         } finally { ownEdit = false; }
     }
     function saveDefinition(group, values) {
+        check(!isReused(group),'复用零件不可修改共享属性，请在下栏选择对应根零件');
         const name = values.name.trim();
         check(name,'请填写零件名');
-        const members = family(group);
+        const root = rootOf(group);
+        const members = [root,...reusedOf(root)];
         const data = {...values};
         delete data.name;
-        const shared = settings({...read(group), ...data, label:name, definition:definition(group)});
-        const rename = name !== labelOf(group);
+        const shared = settings({...read(root), ...data, label:name, definition:definition(root)});
+        const rename = name !== labelOf(root);
         editProperties('修改共享零件属性',members,() => {
             members.forEach((g,i) => {
                 const {half,open} = read(g);
-                write(g,{...shared,half,open});
+                write(g,{...shared,half,open,reused:g!==root});
                 if (rename) instanceName(g,i);
             });
         });
@@ -745,9 +787,11 @@
     }
     function cloneChildren(source, target) {
         const offset = sub(target.origin,source.origin);
+        const lock = isReused(target);
         function copyInto(el,parent) {
             const node = el instanceof Group ? el.getChildlessCopy(false) : new el.constructor(el);
             shift(node,offset);
+            node.locked = lock;
             node.addTo(parent).init();
             if (el instanceof Group) {
                 node.createUniqueName?.();
@@ -761,14 +805,21 @@
         if (!pending.linked.size || !Undo.current_save) return;
         const current = parts();
         const changed = new Map();
+        const reverted = new Set();
         for (const [group,before] of pending.linked) {
             if (!current.includes(group) || contents(group) === before) continue;
+            if (isReused(group)) { reverted.add(group); continue; }
             const id = definition(group);
             if (!changed.has(id) || group === pending.group) changed.set(id,group);
         }
-        if (!changed.size) return;
+        if (!changed.size && !reverted.size) return;
         const save = Undo.current_save;
-        const targets = current.filter(g => changed.has(definition(g)) && changed.get(definition(g)) !== g);
+        const targetSet = new Set(current.filter(g => changed.has(definition(g)) && changed.get(definition(g)) !== g));
+        for (const g of reverted) {
+            const root = rootOf(g);
+            if (root && root !== g && current.includes(root)) targetSet.add(g);
+        }
+        const targets = [...targetSet];
         if (!targets.length) return;
         for (const g of changed.values()) walk(g,checkModel);
         if (!save.outliner) save.outliner = Outliner.toJSON();
@@ -788,7 +839,7 @@
         // A new linked mesh needs a complete post snapshot even for UV tools.
         delete aspects.uv_only;
         for (const target of targets) {
-            const source = changed.get(definition(target));
+            const source = changed.get(definition(target)) || rootOf(target);
             const previous = [...target.children];
             try { cloneChildren(source,target); }
             catch (err) {
@@ -801,6 +852,9 @@
             });
         }
         Canvas.updateAll();
+        if (reverted.size && !changed.size) {
+            Blockbench.showQuickMessage('复用零件不可修改，已还原 · 请在下栏编辑对应的根零件', 4500);
+        }
     }
     function checkModel(node) {
         check(node instanceof Group || node instanceof Mesh || node instanceof Cube,
@@ -886,6 +940,7 @@
         }, ({name,xyz}) => {
             check(name.trim(),'请填写零件名');
             checkFree([xyz]);
+            setLeftTab('hexie');
             change('新建随心导零件',[],remember => {
                 view().mode = 'edit';
                 const group = new Group({name:name.trim(),origin:mul(xyz,16)}).init();
@@ -895,10 +950,12 @@
             });
         });
     }
-    // The panel selects a view into a project. Outliner.root, Project.outliner,
-    // Project.textures and the Three.js hierarchy always contain the full assembly.
+    // The panel lives in the left sidebar with a top tab bar switching between
+    // Blockbench's native UV/Texture panels and HeXie's split outliners.
+    // Outliner.root, Project.outliner, Project.textures and Three.js stay intact.
     const views = new WeakMap();
-    let partPanel, partStyle, displayedProject, editing, changingView = false;
+    let partPanel, partStyle, leftNav, leftBarEl, leftTab = 'hexie';
+    let displayedProject, isolatedTextures = false, editing, changingView = false;
     const inWorkspace = () => !!Project && Format.id === 'free' && (Modes.edit || Modes.paint);
     function view() {
         if (!views.has(Project)) views.set(Project,{id:undefined,mode:'edit',allTextures:false,dim:false});
@@ -909,12 +966,98 @@
         const id = view().id;
         return id && Outliner.root.find(g => g.uuid === id && isPart(g)) || null;
     }
-    function restorePanels() {
-        if (displayedProject && displayedProject === Project && partPanel.inside_vue.active) {
-            Panels.outliner.inside_vue.root = Outliner.root;
+    function getLeftBar() {
+        if (typeof document === 'undefined') return null;
+        return document.getElementById('left_bar')
+            || Panels.uv?.node?.closest?.('.sidebar')
+            || Panels.textures?.node?.closest?.('.sidebar')
+            || null;
+    }
+    function setLeftTab(tab) {
+        leftTab = tab === 'native' ? 'native' : 'hexie';
+        syncLeftSidebar();
+    }
+    function syncLeftSidebar() {
+        const bar = getLeftBar();
+        if (leftBarEl && leftBarEl !== bar) {
+            leftBarEl.classList.remove('hx-left-native','hx-left-hexie');
+        }
+        leftBarEl = bar;
+        const active = inWorkspace();
+        if (leftNav) {
+            leftNav.visible = active;
+            leftNav.tab = leftTab;
+        }
+        if (!bar) return;
+        if (!active) {
+            const had = bar.classList.contains('hx-left-native') || bar.classList.contains('hx-left-hexie');
+            bar.classList.remove('hx-left-native','hx-left-hexie');
+            if (had && typeof updateInterfacePanels === 'function') updateInterfacePanels();
+            return;
+        }
+        if (leftNav && bar.firstElementChild !== leftNav.$el) bar.prepend(leftNav.$el);
+        let migrated = false;
+        if (partPanel && (partPanel.slot !== 'left_bar' || partPanel.position_data?.slot !== 'left_bar')) {
+            if (typeof partPanel.moveTo === 'function') partPanel.moveTo('left_bar');
+            if (partPanel.position_data) {
+                partPanel.position_data.slot = 'left_bar';
+                partPanel.position_data.fixed_height = false;
+            }
+            migrated = true;
+        }
+        const wantHexie = leftTab === 'hexie';
+        if (wantHexie && partPanel?.position_data?.folded) {
+            partPanel.position_data.folded = false;
+            partPanel.node?.closest?.('.panel_container')?.classList.remove('folded');
+            migrated = true;
+        }
+        const prev = bar.classList.contains('hx-left-hexie') ? 'hexie'
+            : bar.classList.contains('hx-left-native') ? 'native' : '';
+        const next = wantHexie ? 'hexie' : 'native';
+        if (prev !== next || migrated) {
+            bar.classList.toggle('hx-left-hexie',wantHexie);
+            bar.classList.toggle('hx-left-native',!wantHexie);
+            if (typeof updateInterfacePanels === 'function') updateInterfacePanels();
+        }
+    }
+    function installLeftNav() {
+        if (typeof document === 'undefined' || leftNav) return;
+        leftNav = new Vue({
+            data:{visible:false,tab:leftTab,reusedCount:0,rootCount:0},
+            methods:{
+                choose(tab) { setLeftTab(tab); }
+            },
+            template:`<div class="hx-left-nav" v-show="visible" @mousedown.stop @dblclick.stop>
+                <button :class="{'hx-current':tab==='native'}" @click="choose('native')" title="切换到 Blockbench 原有左侧控件（UV / 纹理）">
+                    <i class="material-icons">texture</i><span>UV · 纹理</span>
+                </button>
+                <button :class="{'hx-current':tab==='hexie'}" @click="choose('hexie')" title="切换到随心导大纲（上：复用零件 / 下：注册零件）">
+                    <i class="material-icons">view_module</i><span>随心导</span><small>{{ reusedCount }}/{{ rootCount }}</small>
+                </button>
+            </div>`
+        }).$mount();
+        const bar = getLeftBar();
+        if (bar) bar.prepend(leftNav.$el);
+    }
+    function removeLeftNav() {
+        if (leftBarEl) {
+            leftBarEl.classList.remove('hx-left-native','hx-left-hexie');
+            leftBarEl = null;
+        }
+        if (!leftNav) return;
+        leftNav.$destroy();
+        leftNav.$el.remove();
+        leftNav = null;
+    }
+    function restoreTexturesOnly() {
+        if (isolatedTextures) {
             Panels.textures.inside_vue.textures = Project.textures;
             Panels.textures.inside_vue.texture_groups = Project.texture_groups;
+            isolatedTextures = false;
         }
+    }
+    function restorePanels() {
+        if (displayedProject && displayedProject === Project) restoreTexturesOnly();
         displayedProject = null;
     }
     function showTextures(group, selectTexture) {
@@ -941,83 +1084,302 @@
             textures[0].select();
         }
     }
+    function findNodeById(id) {
+        if (!id) return null;
+        if (typeof OutlinerNode !== 'undefined' && OutlinerNode.uuids?.[id]) return OutlinerNode.uuids[id];
+        let found = null;
+        for (const root of Outliner.root) {
+            walk(root, n => { if (!found && n.uuid === id) found = n; });
+            if (found) break;
+        }
+        return found;
+    }
+    function pruneTopNodes(list) {
+        const set = new Set(list.filter(Boolean));
+        return [...set].filter(node => {
+            let p = node.parent;
+            while (p instanceof Group) {
+                if (set.has(p)) return false;
+                p = p.parent;
+            }
+            return true;
+        });
+    }
+    function countElements(node) {
+        let total = 0;
+        walk(node, n => { if (!(n instanceof Group)) total++; });
+        return total;
+    }
+    function suggestCell(nodes) {
+        const used = new Set(parts().map(g => cellOf(g).join(',')));
+        const first = nodes.find(n => Array.isArray(n?.origin) && n.origin.length === 3);
+        if (first) {
+            const guess = first.origin.map(n => Math.round(n / 16));
+            if (guess.every(Number.isFinite) && !used.has(guess.join(','))) return guess;
+        }
+        return nextCell();
+    }
+    function moveNodeWithCompensation(node, targetRoot, container, remember) {
+        const rotatedAncestors = [];
+        let p = node.parent;
+        while (p instanceof Group && p !== targetRoot) {
+            if (p.rotation?.some(r => Math.abs(r) > 1e-6)) rotatedAncestors.unshift(p);
+            p = p.parent;
+        }
+        let dest = container;
+        for (const anc of rotatedAncestors) {
+            const shell = new Group({name:anc.name,origin:[...anc.origin],rotation:[...anc.rotation]}).init();
+            shell.addTo(dest);
+            remember(shell);
+            dest = shell;
+        }
+        node.locked = false;
+        node.addTo(dest);
+        walk(node, n => { n.locked = false; remember(n); });
+    }
+    function adoptNodesIntoPart(rawNodes, targetRoot) {
+        check(targetRoot && isPart(targetRoot) && !isReused(targetRoot),'只能将模型拖入下栏的注册根零件');
+        const nodes = pruneTopNodes(rawNodes).filter(n => n && n !== targetRoot);
+        check(nodes.length,'没有可加入的模型');
+        for (const node of nodes) {
+            checkModel(node);
+            walk(node, sub => {
+                check(!isPart(sub),'不能将已有随心导零件「'+sub.name+'」嵌套进另一个零件');
+                check(sub !== targetRoot,'不能将父组拖入自身的子零件中');
+            });
+        }
+        const moving = nodes.filter(n => n.parent !== targetRoot);
+        if (!moving.length) {
+            Blockbench.showQuickMessage('所选模型已在「'+labelOf(targetRoot)+'」中');
+            return;
+        }
+        const siblings = reusedOf(targetRoot);
+        const existing = [targetRoot,...siblings,...moving];
+        for (const n of moving) {
+            if (n.parent instanceof Group && !existing.includes(n.parent)) existing.push(n.parent);
+        }
+        change('将模型加入「'+labelOf(targetRoot)+'」',existing,remember => {
+            const q = yawOf(targetRoot);
+            let container = targetRoot;
+            if (q !== 0) {
+                const comp = new Group({name:'变换补偿',origin:[...targetRoot.origin],rotation:[0,90*q,0]}).init();
+                comp.addTo(targetRoot);
+                remember(comp);
+                container = comp;
+            }
+            for (const node of moving) moveNodeWithCompensation(node,targetRoot,container,remember);
+            for (const target of siblings) {
+                const previous = [...target.children];
+                cloneChildren(targetRoot,target);
+                for (const child of previous) child.remove(false);
+                for (const child of target.children) walk(child,remember);
+            }
+            return targetRoot;
+        });
+        const vm = partPanel?.inside_vue;
+        if (vm) vm.$set ? vm.$set(vm.expanded,targetRoot.uuid,true) : (vm.expanded[targetRoot.uuid] = true);
+        const syncMsg = siblings.length ? '（已同步 '+siblings.length+' 个复用件）' : '';
+        Blockbench.showQuickMessage('已将 '+moving.length+' 项加入「'+labelOf(targetRoot)+'」'+syncMsg,3500);
+    }
+    function ejectChildFromRoot(rootId, childId) {
+        const root = parts().find(g => g.uuid === rootId && !isReused(g));
+        check(root,'未找到对应的注册根零件');
+        const child = root.children.find(c => c.uuid === childId);
+        check(child,'未找到要移出的子模型');
+        const siblings = reusedOf(root);
+        change('从「'+labelOf(root)+'」移出模型',[root,...siblings,child],remember => {
+            if (typeof child.addTo === 'function') child.addTo();
+            if (child.parent instanceof Group) {
+                const idx = child.parent.children.indexOf(child);
+                if (idx >= 0) child.parent.children.splice(idx,1);
+                child.parent = 'root';
+            }
+            if (!Outliner.root.includes(child)) Outliner.root.push(child);
+            for (const target of siblings) {
+                const previous = [...target.children];
+                cloneChildren(root,target);
+                for (const old of previous) old.remove(false);
+                for (const c of target.children) walk(c,remember);
+            }
+            return root;
+        });
+        Blockbench.showQuickMessage('已将「'+child.name+'」移回右侧大纲顶层');
+    }
+    function selectNodesRaw() {
+        return pruneTopNodes([...Group.multi_selected,...Outliner.selected]).filter(n => {
+            const top = topLevel(n);
+            return !isPart(top);
+        });
+    }
+    function adoptSelectedToRoot(targetRoot) {
+        const nodes = selectNodesRaw();
+        check(nodes.length,'请先在右侧大纲选中尚未归入零件的模型或组');
+        adoptNodesIntoPart(nodes,targetRoot);
+    }
+    function createPartFromNodes(rawNodes) {
+        const nodes = pruneTopNodes(rawNodes);
+        check(nodes.length,'请先选中要定义为零件的模型或组');
+        for (const node of nodes) {
+            checkModel(node);
+            walk(node,sub => check(!isPart(sub),'不能将已有随心导零件「'+sub.name+'」定义为新零件'));
+        }
+        ask('edit','将模型定义为随心导注册零件',{
+            name:{label:'零件名',type:'text',value:nodes[0].name || '零件'},
+            xyz:vec('基准格 XYZ（不移动模型）',suggestCell(nodes)),
+            ...definitionFields(defaults)
+        }, ({name,xyz,...values}) => {
+            checkFree([xyz]);
+            check(name.trim(),'请填写零件名');
+            const data = settings(values);
+            setLeftTab('hexie');
+            const existing = [...nodes];
+            for (const n of nodes) {
+                if (n.parent instanceof Group && !existing.includes(n.parent)) existing.push(n.parent);
+            }
+            let created;
+            change('定义随心导零件',existing,remember => {
+                const group = new Group({name:name.trim(),origin:mul(xyz,16)}).init();
+                remember(group);
+                for (const node of nodes) moveNodeWithCompensation(node,group,group,remember);
+                identify(group,data);
+                created = group;
+                return group;
+            });
+            const vm = partPanel?.inside_vue;
+            if (created && vm) vm.$set ? vm.$set(vm.expanded,created.uuid,true) : (vm.expanded[created.uuid] = true);
+        });
+    }
     function refreshParts(selectTexture = false) {
         if (!inWorkspace()) {
             clearViewport();
             restorePanels();
+            syncLeftSidebar();
             return;
         }
+        syncLocks();
         const all = parts(), state = view(), vm = partPanel.inside_vue;
         const projectChanged = displayedProject !== Project;
-        if (projectChanged) vm.query = '';
+        if (projectChanged) {
+            vm.reusedQuery = '';
+            vm.rootQuery = '';
+            vm.expanded = {};
+        }
         if (state.id !== null && all.length && !all.some(g => g.uuid === state.id)) {
-            const initial = selectedRoot() || (all.length === Outliner.root.length ? all[0] : null);
+            const initial = selectedRoot() || (all.length === Outliner.root.length ? all.find(g => !isReused(g)) || all[0] : null);
             state.id = initial?.uuid || null;
         }
         const group = activePart();
+        const groupReused = !!group && isReused(group);
+        if (groupReused && state.mode !== 'assembly') state.mode = 'assembly';
         const switched = projectChanged || vm.active !== (group?.uuid || '');
         if (!group) restorePanels();
         if (!all.length) state.id = undefined;
         vm.readOnly = !Modes.edit;
         vm.active = group?.uuid || '';
+        vm.activeReused = groupReused;
+        vm.activeRootId = group ? rootOf(group).uuid : '';
+        vm.activeName = group ? (groupReused ? group.name : labelOf(group)) : '';
+        vm.activeRootName = group ? labelOf(rootOf(group)) : '';
         vm.allTextures = state.allTextures;
-        const rows = new Map();
+        const legacyCounts = new Map();
         for (const g of all) {
-            const rowInfo = rowIdentity(g), id = rowInfo.key;
-            if (!rows.has(id)) {
-                let role;
-                try { role = metaOf(g).role; } catch { role = 'invalid'; }
-                const icon = {static:'view_in_ar',door:'meeting_room',coupler:'link'}[role] || 'warning';
-                rows.set(id,{id:g.uuid,key:id,name:rowInfo.name,legacy:rowInfo.legacy,icon,disabled:true,items:[]});
-            }
-            const row = rows.get(id);
-            if (g === group) row.id = g.uuid;
-            row.disabled &&= g.export === false;
-            row.items.push({id:g.uuid,position:g.origin.map(n => +(n/16).toFixed(3)).join(', ')});
+            const info = rowIdentity(g);
+            if (info.legacy) legacyCounts.set(info.key,(legacyCounts.get(info.key) || 0)+1);
         }
-        vm.rows = [...rows.values()];
+        const reusedRows = [], rootRows = [];
+        for (const g of all) {
+            let role;
+            try { role = metaOf(g).role; } catch { role = 'invalid'; }
+            const icon = {static:'view_in_ar',door:'meeting_room',coupler:'link'}[role] || 'warning';
+            const position = g.origin.map(n => +(n/16).toFixed(3)).join(', ');
+            if (isReused(g)) {
+                const root = rootOf(g);
+                reusedRows.push({
+                    id:g.uuid, rootId:root.uuid, name:g.name, rootName:labelOf(root),
+                    icon, disabled:g.export === false, position
+                });
+            } else {
+                const info = rowIdentity(g);
+                const legacyCount = info.legacy ? (legacyCounts.get(info.key) || 1) : 1;
+                const children = g.children.map(c => ({
+                    id:c.uuid,
+                    name:c.name || (c instanceof Group ? '组' : '模型'),
+                    icon:c instanceof Group ? 'folder' : c instanceof Mesh ? 'change_history' : 'check_box_outline_blank',
+                    count:c instanceof Group ? countElements(c) : 0
+                }));
+                rootRows.push({
+                    id:g.uuid, key:g.uuid, name:labelOf(g), icon,
+                    disabled:g.export === false, position,
+                    reusedCount:reusedOf(g).length,
+                    childCount:countElements(g),
+                    children,
+                    legacy:info.legacy && legacyCount > 1, legacyCount
+                });
+            }
+        }
+        vm.reusedRows = reusedRows;
+        vm.rootRows = rootRows;
         vm.count = all.length;
+        vm.affected = group ? family(group).length : 1;
         vm.dim = state.dim;
         vm.mode = state.mode;
+        if (leftNav) {
+            leftNav.reusedCount = reusedRows.length;
+            leftNav.rootCount = rootRows.length;
+        }
         if (projectChanged || switched || vm.readOnly) closeInspector();
         const title = partPanel.handle?.querySelector('span');
         if (title) title.textContent = '随心导 · 零件';
-        if (group) {
-            Panels.outliner.inside_vue.root = group.children;
+        // Never isolate the right native Outliner; only filter Textures when editing a root part.
+        if (group && !groupReused) {
             showTextures(group, selectTexture === true || switched);
+            isolatedTextures = true;
+        } else if (groupReused) {
+            restoreTexturesOnly();
         }
         displayedProject = Project;
+        syncLeftSidebar();
         refreshViewport();
     }
     function focusPart(group, fromViewport = false) {
         if (!inWorkspace() || changingView) return;
         changingView = true;
         try {
-            if (!fromViewport) unselectAllElements();
+            const reused = !!group && isReused(group);
+            if (reused) unselectAllElements();
             cancelDraft();
             const state = view();
             state.id = group?.uuid || null;
-            if (!group || state.mode === 'anchor') state.mode = 'edit';
+            if (!group) state.mode = 'edit';
+            else if (reused) state.mode = 'assembly';
+            else if (!fromViewport || state.mode === 'anchor') state.mode = 'edit';
             state.allTextures = false;
-            Panels.outliner.inside_vue.options.search_term = '';
             Panels.textures.inside_vue.search_term = '';
             refreshParts(true);
-            if (!fromViewport) updateSelection();
+            if (reused) updateSelection();
             const vm = partPanel.inside_vue;
-            if (group && vm.query && !vm.filtered.some(row => row.id === group.uuid)) vm.query = '';
+            if (group) {
+                if (reused && vm.reusedQuery && !vm.filteredReused.some(r => r.id === group.uuid)) vm.reusedQuery = '';
+                if (!reused && vm.rootQuery && !vm.filteredRoots.some(r => r.id === group.uuid)) vm.rootQuery = '';
+            }
             vm.$nextTick(() => {
-                vm.$el.querySelector('.hx-current')?.scrollIntoView({block:'nearest'});
-                const list = document.getElementById('cubes_list');
-                if (list) list.scrollTop = 0;
+                vm.$el.querySelector('.hx-row.hx-current')?.scrollIntoView({block:'nearest'});
             });
         } finally { changingView = false; }
     }
     function followSelection() {
-        if (ownEdit || changingView || !inWorkspace() || !view().id || (editing && Undo.current_save)) return;
+        if (ownEdit || changingView || !inWorkspace() || (editing && Undo.current_save)) return;
         const roots = new Set([...Group.multi_selected,...Outliner.selected].map(topLevel));
         if (!roots.size) return;
-        if (visual) closeInspector();
-        const group = roots.size === 1 && selectedRoot() || null;
+        // Selecting loose/non-part elements in the right Outliner should not disturb the left HeXie view.
+        if (roots.size !== 1) return;
+        const group = selectedRoot();
+        if (!group) return;
+        if (visual && group !== visual.g) closeInspector();
+        if (isReused(group)) {
+            focusPart(group,false);
+            return;
+        }
         if (view().mode !== 'edit') setMode('edit');
         if (group !== activePart()) focusPart(group,true);
     }
@@ -1029,28 +1391,16 @@
         const linked = new Map();
         if (aspects.outliner || aspects.elements || aspects.groups || aspects.group) {
             for (const g of roots) {
-                if (g && isPart(g) && family(g).length > 1) linked.set(g,contents(g));
+                if (g && isPart(g) && (family(g).length > 1 || isReused(g))) linked.set(g,contents(g));
             }
         }
         for (const g of roots) if (g) legacyRows.delete(g);
-        editing = {project:Project, group, linked, before:group && aspects.outliner ? new Set(Outliner.root) : null};
+        editing = {project:Project, group, linked};
     }
-    function finishTreeEdit({message,aspects}) {
+    function finishTreeEdit({aspects}) {
         const pending = editing;
         editing = null;
         if (!pending || pending.project !== Project || ownEdit) return;
-        const {group, before} = pending;
-        const creating = ['Add cube','Add primitive','Add group'].includes(message);
-        if (before && Outliner.root.includes(group) &&
-            (creating || ['Paste Elements','Move elements in outliner','Duplicate selection'].includes(message))) {
-            const added = Outliner.root.filter(n => !before.has(n) && !isPart(n)
-                && (n instanceof Cube || n instanceof Mesh || n instanceof Group));
-            for (const node of added) {
-                if (creating) shift(node,group.origin);
-                node.addTo(group);
-            }
-            if (added.length) Canvas.updateAll();
-        }
         mirrorEdits(pending,aspects);
     }
     function resetView() {
@@ -1066,36 +1416,20 @@
         load_undo_save() { legacyRows = new WeakMap(); resetView(); },
         undo:resetView, redo:resetView, select_project:resetView, select_mode:resetView,
         update_selection:followSelection,
-        unselect_project() { editing = null; displayedProject = null; clearViewport(); },
+        unselect_project() { editing = null; displayedProject = null; isolatedTextures = false; clearViewport(); syncLeftSidebar(); },
         add_texture() {
-            if (!ownEdit && activePart() && !(editing && Undo.current_save)) {
+            if (!ownEdit && activePart() && !isReused(activePart()) && !(editing && Undo.current_save)) {
                 view().allTextures = true;
                 refreshParts();
             }
         }
     };
-    let expandedPanel;
-    function expandInspector(open) {
-        if (!partPanel?.position_data) return;
-        const position = partPanel.position_data;
-        if (open && !expandedPanel) {
-            expandedPanel = {position,height:position.height,fixed:position.fixed_height};
-            position.fixed_height = true;
-            position.height = Math.max(position.height, Math.min(390,Math.round(window.innerHeight*0.5)));
-        } else if (!open && expandedPanel) {
-            expandedPanel.position.height = expandedPanel.height;
-            expandedPanel.position.fixed_height = expandedPanel.fixed;
-            expandedPanel = null;
-        } else return;
-        updateInterfacePanels();
-    }
     function closeInspector() {
         if (!partPanel) return;
         const wasOpen = partPanel.inside_vue.inspector;
         partPanel.inside_vue.inspector = '';
         partPanel.inside_vue.problem = '';
         if (ghost && !draft) cancelDraft();
-        expandInspector(false);
         endVisual();
         if (wasOpen) partPanel.inside_vue.$nextTick(()=>{
             partPanel?.inside_vue.$el.querySelector('.hx-row.hx-current')?.scrollIntoView({block:'nearest'});
@@ -1103,6 +1437,9 @@
     }
     function openInspector(group, tab = 'part') {
         if (!group || !Modes.edit) return;
+        const reused = isReused(group);
+        if (reused) tab = 'instance';
+        setLeftTab('hexie');
         if (activePart() !== group) focusPart(group);
         const vm = partPanel.inside_vue;
         const s = read(group);
@@ -1127,7 +1464,6 @@
             half:select('安装面',halves,s.half,()=>s.allowFlip),
             open:{label:'初始打开',type:'checkbox',condition:()=>s.role==='door'}
         };
-        expandInspector(true);
         if (tab==='part') startVisual(currentTool || defaultVisual(s));
     }
     function applyInspector() {
@@ -1195,7 +1531,7 @@
         const g = activePart();
         check(g,'请选择零件');
         view().clipboard = g.uuid;
-        Blockbench.showQuickMessage('已复制「'+labelOf(g)+'」，粘贴将放置关联实例');
+        Blockbench.showQuickMessage('已复制「'+labelOf(g)+'」，粘贴将在上方放置复用实例');
     }
     function pasteInstance() {
         const g = parts().find(g=>g.uuid===view().clipboard);
@@ -1203,11 +1539,31 @@
         focusPart(g);
         startPlacement(false);
     }
+    function reuseRoot(id) {
+        const g = id ? parts().find(m=>m.uuid===id) : activePart();
+        check(g,'请选择要复用的注册根零件');
+        const root = rootOf(g);
+        setLeftTab('hexie');
+        focusPart(root);
+        startPlacement(false);
+    }
+    function editRootPart(id) {
+        const g = id ? parts().find(m=>m.uuid===id) : activePart();
+        check(g,'未找到对应的根零件');
+        const root = rootOf(g);
+        setLeftTab('hexie');
+        focusPart(root);
+    }
     function deleteInstance() {
         const g = activePart();
         check(g,'请选择实例');
-        const other = family(g).find(m=>m!==g);
+        if (!isReused(g)) {
+            const copies = reusedOf(g);
+            check(!copies.length,'该根零件仍有 '+copies.length+' 个复用实例，请先删除或独立上方的复用零件');
+        }
+        const other = isReused(g) ? (reusedOf(g).find(m=>m!==g) || rootOf(g)) : null;
         cancelDraft();
+        if (isReused(g)) setLocked(g,false);
         g.remove(true);
         focusPart(other || null);
     }
@@ -1216,17 +1572,30 @@
         if (!g || !Modes.edit) return;
         if (g!==activePart()) focusPart(g);
         const item = (name,icon,click) => ({name,icon,click:guarded(click)});
-        const actions = [
-            item('零件属性','tune',()=>openInspector(g)),
-            item('实例属性','place',()=>openInspector(g,'instance')),
+        const reused = isReused(g);
+        const actions = reused ? [
+            item('实例位置与朝向','place',()=>openInspector(g,'instance')),
+            item('前往编辑根零件','edit',()=>editRootPart(g.uuid)),
+            '_',
+            item('再复用一件','add',()=>reuseRoot(g.uuid)),
+            item('复制实例   Ctrl+C','content_copy',copyInstance),
+            ...(view().clipboard ? [item('粘贴复用实例   Ctrl+V','content_paste',pasteInstance)] : []),
+            item('独立为新根零件','link_off',()=>detach(g)),
+            item('放置 / 阵列…','view_module',place),
+            '_',item('删除复用实例','delete',deleteInstance)
+        ] : [
+            item('将右侧已选模型加入此零件','move_to_inbox',()=>adoptSelectedToRoot(g)),
+            '_',
+            item('零件属性与可视属性','tune',()=>openInspector(g,'part')),
+            item('实例位置与朝向','place',()=>openInspector(g,'instance')),
             item('调整基准方块','my_location',()=>setMode('anchor')),
             '_',
+            item('在上方复用此零件','add',()=>reuseRoot(g.uuid)),
+            item('放置 / 阵列复用…','view_module',place),
             item('复制实例   Ctrl+C','content_copy',copyInstance),
-            ...(view().clipboard ? [item('粘贴关联实例   Ctrl+V','content_paste',pasteInstance)] : []),
-            item('创建独立副本','file_copy',()=>startPlacement(true)),
-            ...(family(g).length>1 ? [item('使当前实例独立','link_off',()=>detach(g))] : []),
-            item('放置 / 阵列…','view_module',place),
-            '_',item('删除当前实例','delete',deleteInstance)
+            ...(view().clipboard ? [item('粘贴复用实例   Ctrl+V','content_paste',pasteInstance)] : []),
+            item('创建独立根零件副本','file_copy',()=>startPlacement(true)),
+            '_',item('删除注册根零件','delete',deleteInstance)
         ];
         new Menu(actions).open(event);
     }
@@ -1335,19 +1704,35 @@
     ];
     function installPanel() {
         partStyle = Blockbench.addCSS(`
+            .hx-left-nav { display:flex; flex:none; gap:3px; padding:3px 4px;
+                background:var(--color-back); border-bottom:1px solid var(--color-border); }
+            .hx-left-nav button { flex:1 1 0px; min-width:0; display:flex; align-items:center; justify-content:center;
+                gap:4px; height:26px; padding:0 6px; border:0; border-radius:4px; background:transparent;
+                color:var(--color-subtle_text); font-size:12px; white-space:nowrap; overflow:hidden; cursor:pointer; }
+            .hx-left-nav button:hover { background:var(--color-button); color:var(--color-text); }
+            .hx-left-nav button.hx-current { background:var(--color-accent); color:var(--color-accent_text); font-weight:500; }
+            .hx-left-nav .material-icons { font-size:15px; }
+            .hx-left-nav small { opacity:.85; font-size:11px; font-variant-numeric:tabular-nums; }
+            #left_bar.hx-left-hexie > .panel_container:not([panel_id=hexie_parts]),
+            #left_bar.hx-left-hexie > .panel:not(#panel_hexie_parts),
+            #left_bar.hx-left-hexie > .panel_spacer,
+            #left_bar.hx-left-hexie > .resizer { display:none !important; }
+            #left_bar.hx-left-native > .panel_container[panel_id=hexie_parts],
+            #left_bar.hx-left-native > #panel_hexie_parts { display:none !important; }
+            #left_bar.hx-left-hexie > .panel_container[panel_id=hexie_parts],
+            #left_bar.hx-left-hexie > #panel_hexie_parts {
+                flex:1 1 0px !important; height:auto !important; min-height:0 !important;
+                max-height:none !important; display:flex !important; flex-direction:column !important;
+            }
+            #left_bar.hx-left-hexie .panel_handle[panel_id=hexie_parts],
+            #left_bar.hx-left-hexie > .panel_container[panel_id=hexie_parts] > .panel_handle,
+            #left_bar.hx-left-hexie > #panel_hexie_parts > .panel_handle,
+            #left_bar.hx-left-hexie #panel_hexie_parts > h3.panel_handle,
+            #left_bar.hx-left-hexie #panel_hexie_parts > .panel_handle { display:none !important; }
             .panel_handle[panel_id=hexie_parts] > span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-            /* Some saved Blockbench layouts disable fixed_height. Give every
-               flex ancestor a bounded size, even on those legacy layouts. */
-            .sidebar > .panel_container[panel_id=hexie_parts]:not(.folded) {
-                flex:0 1 auto; height:170px; min-height:132px; max-height:clamp(145px,35vh,380px);
-            }
-            .sidebar > .panel_container[panel_id=hexie_parts]:has(.hx-inspector):not(.folded) {
-                min-height:195px; max-height:clamp(220px,52vh,480px);
-            }
-            .sidebar > .panel_container[panel_id=hexie_parts].folded { height:auto !important; flex:0 0 auto; }
-            #panel_hexie_parts { flex:1 1 0px; min-height:0; min-width:0; overflow:hidden; }
+            #panel_hexie_parts { display:flex; flex-direction:column; flex:1 1 0px; min-height:0; min-width:0; overflow:hidden; }
             #panel_hexie_parts > .hx-parts { display:flex; flex-direction:column; flex:1 1 0px;
-                min-height:0; min-width:0; overflow:hidden; padding:2px 6px 4px; }
+                min-height:0; min-width:0; overflow:hidden; padding:3px 6px 4px; }
             .hx-parts > .hx-line,.hx-parts > .hx-notice { flex:none; min-width:0; }
             .hx-parts [title], .hx-modes [title] { box-sizing:border-box; }
             .hx-parts .hx-line, .hx-modes { display:flex; align-items:center; gap:3px; }
@@ -1356,21 +1741,54 @@
                 background:transparent; box-shadow:none; color:var(--color-text); white-space:nowrap; }
             .hx-parts button:hover,.hx-modes button:hover,.hx-row:hover { background:var(--color-button); }
             .hx-parts .material-icons,.hx-modes .material-icons { font-size:16px; }
-            .hx-parts button:disabled { opacity:.4; }
+            .hx-parts button:disabled,.hx-modes button:disabled { opacity:.4; cursor:not-allowed; }
             .hx-parts .hx-current,.hx-parts button.hx-current,.hx-modes button.hx-current {
                 color:var(--color-accent_text); background:var(--color-accent); }
             .hx-row.hx-current button,.hx-row:hover button { color:inherit; }
+            .hx-parts .hx-pane { display:flex; flex-direction:column; min-height:0; min-width:0; overflow:hidden; }
+            .hx-parts .hx-pane-head { display:flex; align-items:center; gap:3px; flex:none; padding:2px 0; }
+            .hx-parts .hx-pane-title { display:flex; align-items:center; gap:4px; flex:1; min-width:0;
+                font-size:12px; font-weight:600; color:var(--color-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+            .hx-parts .hx-pane-title small { font-weight:400; color:var(--color-subtle_text); font-variant-numeric:tabular-nums; }
+            .hx-parts .hx-splitter { flex:none; height:8px; margin:2px -6px; cursor:ns-resize;
+                display:flex; align-items:center; justify-content:center; user-select:none; touch-action:none;
+                border-top:1px solid var(--color-border); border-bottom:1px solid var(--color-border);
+                background:var(--color-back); }
+            .hx-parts .hx-splitter::before { content:''; width:34px; height:2px; border-radius:2px; background:var(--color-subtle_text); opacity:.5; }
+            .hx-parts .hx-splitter:hover::before,.hx-parts .hx-splitter.hx-dragging::before { background:var(--color-accent); opacity:1; }
             .hx-parts .hx-items { flex:1 1 0px; min-height:0; overflow-x:hidden; overflow-y:auto;
-                overscroll-behavior:contain; margin:3px 0; scrollbar-gutter:stable; }
+                overscroll-behavior:contain; margin:3px 0 0; scrollbar-gutter:stable; }
             .hx-parts .hx-row { display:flex; border-radius:3px; align-items:center; }
-            .hx-parts .hx-row button { height:22px; }
+            .hx-parts .hx-row button { height:23px; }
             .hx-parts .hx-name { flex:1; min-width:0; justify-content:flex-start; text-align:left; gap:5px; }
             .hx-parts .hx-name span,.hx-parts .hx-clip { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-            .hx-parts .hx-count { padding:0 5px; opacity:.85; font-variant-numeric:tabular-nums; }
+            .hx-parts .hx-count,.hx-parts .hx-pos { padding:0 4px; opacity:.8; font-size:11px; font-variant-numeric:tabular-nums; }
+            .hx-parts .hx-add-reuse { color:var(--color-accent); }
+            .hx-parts .hx-row.hx-current .hx-add-reuse { color:inherit; }
             .hx-parts .hx-off { opacity:.55; }
+            .hx-parts .hx-caret { min-width:18px; width:18px; padding:0; opacity:.75; }
+            .hx-parts .hx-caret:hover { opacity:1; }
+            .hx-parts .hx-children { margin:0 0 3px 16px; padding-left:5px; border-left:1px solid var(--color-border); }
+            .hx-parts .hx-child-row { display:flex; align-items:center; border-radius:3px; }
+            .hx-parts .hx-child-row:hover { background:var(--color-button); }
+            .hx-parts .hx-child-row button { height:21px; font-size:12px; }
+            .hx-parts .hx-child-row .material-icons { font-size:14px; opacity:.8; }
+            .hx-parts .hx-eject { opacity:.6; }
+            .hx-parts .hx-eject:hover { opacity:1; color:var(--color-error,#f4514e); }
+            .hx-parts .hx-row.hx-drop-target { outline:2px solid var(--color-accent); outline-offset:-2px;
+                background:color-mix(in srgb,var(--color-accent) 24%,transparent); }
+            .hx-parts .hx-pane.hx-drop-new { outline:2px dashed var(--color-accent); outline-offset:-2px;
+                background:color-mix(in srgb,var(--color-accent) 10%,transparent); border-radius:4px; }
+            .hx-parts .hx-pane.hx-drop-deny { outline:2px dashed var(--color-error,#f4514e); outline-offset:-2px;
+                background:color-mix(in srgb,var(--color-error,#f4514e) 12%,transparent); border-radius:4px; }
+            .hx-parts .hx-drop-banner { flex:none; margin:2px 0; padding:3px 6px; border-radius:4px; font-size:12px;
+                text-align:center; background:var(--color-accent); color:var(--color-accent_text); }
+            .hx-parts .hx-drop-banner.hx-deny { background:var(--color-error,#f4514e); color:#fff; }
+            .hx-parts .hx-readonly-banner { display:flex; align-items:center; gap:4px; padding:4px 6px; margin:4px 0 2px;
+                border-radius:4px; background:var(--color-back); font-size:12px; color:var(--color-subtle_text); }
             .hx-parts input,.hx-parts select,.hx-modes input { padding:2px 4px; height:24px; min-width:0; }
             .hx-parts input[type=search],.hx-parts select { flex:1; width:100%; }
-            .hx-parts p { margin:4px 1px; color:var(--color-subtle_text); font-size:12px; }
+            .hx-parts p { margin:4px 2px; color:var(--color-subtle_text); font-size:12px; line-height:1.45; }
             .hx-parts summary { cursor:pointer; font-size:13px; padding:6px 3px; font-weight:500;
                 border-top:1px solid var(--color-border); color:var(--color-text); list-style:none; }
             .hx-parts summary::-webkit-details-marker { display:none; }
@@ -1443,21 +1861,31 @@
         `);
         partPanel = new Panel('hexie_parts',{
             name:'随心导 · 装配体',icon:'view_module',condition:inWorkspace,
-            default_position:{slot:Panels.outliner.slot === 'left_bar' ? 'left_bar' : 'right_bar',height:170,fixed_height:true,sidebar_index:7},
-            insert_before:'outliner',resizable:true,min_height:132,
+            default_position:{slot:'left_bar',height:420,fixed_height:false,sidebar_index:0},
+            resizable:true,min_height:160,
             component:{
                 name:'hexie-parts',components:{'hx-number':numberControl},
-                data() { return {rows:[],active:'',count:0,mode:'edit',allTextures:false,dim:false,query:'',readOnly:false,
+                data() { return {reusedRows:[],rootRows:[],active:'',activeReused:false,activeRootId:'',activeName:'',activeRootName:'',
+                    count:0,affected:1,mode:'edit',allTextures:false,dim:false,reusedQuery:'',rootQuery:'',readOnly:false,
+                    splitRatio:0.48,resizing:null,expanded:{},dropTarget:null,
                     inspector:'',inspected:'',fields:{},form:{},problem:'',axes,units}; },
                 computed:{
-                    filtered() {
-                        const q = this.query.trim().toLowerCase().replace(/\s/g,'');
-                        return this.rows.filter(r => r.name.toLowerCase().replace(/\s/g,'').includes(q)
-                            || r.items.some(i=>i.position.replace(/\s/g,'').includes(q)));
+                    filteredReused() {
+                        const q = this.reusedQuery.trim().toLowerCase().replace(/\s/g,'');
+                        if (!q) return this.reusedRows;
+                        return this.reusedRows.filter(r => r.name.toLowerCase().replace(/\s/g,'').includes(q)
+                            || r.rootName.toLowerCase().replace(/\s/g,'').includes(q)
+                            || r.position.replace(/\s/g,'').includes(q));
                     },
-                    current() { return this.rows.find(r=>r.id===this.active); },
-                    legacy() { return !!this.current?.legacy && this.current.items.length>1; },
-                    affected() { return this.legacy ? 1 : this.current?.items.length || 1; },
+                    filteredRoots() {
+                        const q = this.rootQuery.trim().toLowerCase().replace(/\s/g,'');
+                        if (!q) return this.rootRows;
+                        return this.rootRows.filter(r => r.name.toLowerCase().replace(/\s/g,'').includes(q)
+                            || r.position.replace(/\s/g,'').includes(q));
+                    },
+                    currentRoot() { return this.rootRows.find(r=>r.id===this.activeRootId); },
+                    legacy() { return !this.activeReused && !!this.currentRoot?.legacy; },
+                    legacyCount() { return this.currentRoot?.legacyCount || 1; },
                     groups() {
                         const list = this.inspector==='part' ? sections : [['当前实例','xyz facing half open']];
                         return list.map(([name,keys])=>({name,keys:keys.split(' ').filter(k=>{
@@ -1471,14 +1899,43 @@
                         const g = id ? parts().find(m=>m.uuid===id) : null;
                         if (!id || g) focusPart(g);
                     },
-                    chooseResult(row) {
-                        const q = this.query.trim().replace(/\s/g,'');
-                        const match = q && row.items.find(i=>i.position.replace(/\s/g,'').includes(q));
-                        this.choose(match ? match.id : row.id);
-                    },
                     blank:guarded(newPart),load:guarded(importPart),edit:guarded(configure),place:guarded(place),
+                    reuse:guarded(reuseRoot),goRoot:guarded(editRootPart),
+                    toggleExpand(id) {
+                        const next = !this.expanded[id];
+                        if (this.$set) this.$set(this.expanded,id,next);
+                        else this.expanded = {...this.expanded,[id]:next};
+                    },
+                    selectChild:guarded(id => {
+                        const node = findNodeById(id);
+                        if (!node) return;
+                        unselectAllElements();
+                        if (typeof node.select === 'function') node.select();
+                        updateSelection();
+                    }),
+                    ejectChild:guarded((rootId,childId) => ejectChildFromRoot(rootId,childId)),
+                    inspectItem:guarded((id,tab)=>{
+                        const g = parts().find(m=>m.uuid===id);
+                        if (g) openInspector(g,tab);
+                    }),
                     menu:guarded(partMenu),close:closeInspector,apply:applyInspector,link:guarded(linkLegacy),
                     invalid(message) { this.problem=message; },
+                    startSplit(e) {
+                        if (e.button !== 0) return;
+                        const rect = this.$el.getBoundingClientRect();
+                        if (rect.height < 80) return;
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        this.resizing = {id:e.pointerId,top:rect.top,height:rect.height};
+                    },
+                    moveSplit(e) {
+                        if (!this.resizing || this.resizing.id !== e.pointerId) return;
+                        const ratio = (e.clientY - this.resizing.top) / this.resizing.height;
+                        this.splitRatio = Math.max(0.2,Math.min(0.8,ratio));
+                    },
+                    endSplit(e) {
+                        if (!this.resizing || this.resizing.id !== e.pointerId) return;
+                        this.resizing = null;
+                    },
                     options(k) {
                         const options = this.fields[k].options;
                         if (k !== 'outward') return options;
@@ -1520,56 +1977,109 @@
                 },
                 template:`<div class="hx-parts" :class="{'hx-inspector':!!inspector}">
                   <template v-if="!inspector">
-                    <div class="hx-line">
-                        <button @click="choose('')" title="装配体总览" :class="{'hx-current':!active}"><i class="material-icons">train</i></button>
-                        <input type="search" v-model="query" :placeholder="'搜索零件 · '+rows.length+' 种 / '+count+' 件'" @keydown.stop>
-                        <template v-if="!readOnly">
-                            <button @click="blank" title="新建零件"><i class="material-icons">add</i></button>
-                            <button @click="load" title="导入模型为零件"><i class="material-icons">file_open</i></button>
-                            <button v-if="!active" @click="edit" title="将所选模型定义为零件"><i class="material-icons">add_box</i></button>
-                        </template>
-                    </div>
-                    <div class="hx-items">
-                        <div v-for="row in filtered" :key="row.key" class="hx-row" @contextmenu.prevent.stop="menu($event,row.id)"
-                            :class="{'hx-current':row.id===active,'hx-off':row.disabled}">
-                            <button class="hx-name" @click="chooseResult(row)" :title="row.name">
-                                <i class="material-icons">{{ row.icon }}</i><span>{{ row.name }}</span>
-                                <small class="hx-count">× {{ row.items.length }}</small>
-                            </button>
-                            <button v-if="row.id===active && !readOnly" @click="edit" title="零件属性"><i class="material-icons">settings</i></button>
-                            <button v-if="!readOnly" @click="menu($event,row.id)" title="更多操作"><i class="material-icons">more_horiz</i></button>
+                    <div class="hx-pane hx-reused-pane" :class="{'hx-drop-deny':dropTarget && dropTarget.kind==='deny'}" :style="{flex:'0 0 '+Math.round(splitRatio*100)+'%'}">
+                        <div class="hx-pane-head">
+                            <div class="hx-pane-title"><i class="material-icons">content_copy</i><span>复用零件</span><small>({{ reusedRows.length }})</small></div>
+                            <button @click="choose('')" title="装配体总览" :class="{'hx-current':!active}"><i class="material-icons">train</i></button>
+                            <button v-if="!readOnly && rootRows.length" @click="place" title="批量放置 / 阵列复用"><i class="material-icons">view_module</i></button>
                         </div>
-                        <p v-if="!rows.length">新建、导入，或将所选模型定义为零件。</p>
-                        <p v-else-if="!filtered.length">未找到零件</p>
+                        <div v-if="dropTarget && dropTarget.kind==='deny'" class="hx-drop-banner hx-deny">复用零件不可修改 · 请拖入下栏注册根零件</div>
+                        <div class="hx-line">
+                            <input type="search" v-model="reusedQuery" placeholder="搜索复用件或坐标 XYZ…" @keydown.stop>
+                        </div>
+                        <div class="hx-items">
+                            <div v-for="item in filteredReused" :key="item.id" class="hx-row hx-reused-row" :data-part-id="item.id" @contextmenu.prevent.stop="menu($event,item.id)"
+                                :class="{'hx-current':item.id===active,'hx-off':item.disabled}">
+                                <button class="hx-name" @click="choose(item.id)" :title="item.name+'（根零件：'+item.rootName+' · 仅可挪动位置，修改请编辑根零件）'">
+                                    <i class="material-icons">{{ item.icon }}</i><span>{{ item.name }}</span>
+                                    <small class="hx-pos">{{ item.position }}</small>
+                                </button>
+                                <button v-if="!readOnly" @click.stop="inspectItem(item.id,'instance')" title="实例位置与朝向"><i class="material-icons">place</i></button>
+                                <button v-if="!readOnly" @click.stop="goRoot(item.rootId)" title="前往编辑对应根零件"><i class="material-icons">edit</i></button>
+                                <button v-if="!readOnly" @click.stop="menu($event,item.id)" title="更多操作"><i class="material-icons">more_horiz</i></button>
+                            </div>
+                            <p v-if="!reusedRows.length">暂无复用零件。点击下方注册零件的 <b>＋</b> 按钮在此添加复用实例（仅移动位置，不可改模型）。</p>
+                            <p v-else-if="!filteredReused.length">未找到匹配的复用零件</p>
+                        </div>
                     </div>
-                    <div class="hx-line hx-foot" v-if="current">
-                        <select :value="active" @change="choose($event.target.value)" title="选择实例 · 基准格 XYZ">
-                            <option v-for="(item,i) in current.items" :key="item.id" :value="item.id">#{{ i+1 }}　{{ item.position }}</option>
-                        </select>
-                        <button v-if="legacy && !readOnly" class="hx-link" @click="link" title="关联相同的旧版零件，之后一起编辑，可撤销">关联 {{ current.items.length }} 件</button>
-                        <button v-if="!readOnly" @click="inspect('instance')" title="实例属性"><i class="material-icons">place</i></button>
-                        <button v-if="!readOnly" @click="place" title="放置与阵列"><i class="material-icons">view_module</i></button>
-                        <button @click="toggleTextures" :title="allTextures ? '仅显示零件贴图' : '显示全部贴图'">
-                            <i class="material-icons">{{ allTextures ? 'collections' : 'image' }}</i>
-                        </button>
+                    <div class="hx-splitter" :class="{'hx-dragging':!!resizing}" title="上下拖动调整分栏比例"
+                        @pointerdown.stop.prevent="startSplit" @pointermove.stop="moveSplit"
+                        @pointerup.stop="endSplit" @pointercancel="resizing=null"></div>
+                    <div class="hx-pane hx-root-pane" :class="{'hx-drop-new':dropTarget && dropTarget.kind==='new-root'}" style="flex:1 1 0px;">
+                        <div class="hx-pane-head">
+                            <div class="hx-pane-title"><i class="material-icons">widgets</i><span>注册零件</span><small>({{ rootRows.length }})</small></div>
+                            <template v-if="!readOnly">
+                                <button @click="blank" title="新建注册零件"><i class="material-icons">add</i></button>
+                                <button @click="load" title="导入模型为注册零件"><i class="material-icons">file_open</i></button>
+                                <button @click="edit" title="将右侧已选模型定义为新注册零件"><i class="material-icons">add_box</i></button>
+                            </template>
+                            <button @click="toggleTextures" :title="allTextures ? '仅显示当前根零件贴图' : '显示全部贴图'">
+                                <i class="material-icons">{{ allTextures ? 'collections' : 'image' }}</i>
+                            </button>
+                        </div>
+                        <div v-if="dropTarget && dropTarget.kind==='root'" class="hx-drop-banner">松手将 {{ dropTarget.count }} 项加入「{{ dropTarget.name }}」</div>
+                        <div v-else-if="dropTarget && dropTarget.kind==='new-root'" class="hx-drop-banner">松手将 {{ dropTarget.count }} 项新建为注册零件</div>
+                        <div class="hx-line">
+                            <input type="search" v-model="rootQuery" placeholder="搜索注册根零件 · 支持从右侧拖入模型…" @keydown.stop>
+                        </div>
+                        <div class="hx-items">
+                            <template v-for="row in filteredRoots">
+                                <div :key="row.key" class="hx-row hx-root-row" :data-part-id="row.id" @contextmenu.prevent.stop="menu($event,row.id)"
+                                    :class="{'hx-current':row.id===active,'hx-off':row.disabled,'hx-drop-target':dropTarget && dropTarget.kind==='root' && dropTarget.id===row.id}">
+                                    <button class="hx-caret" @click.stop="toggleExpand(row.id)" :title="expanded[row.id]?'收起内部模型':'展开查看内部模型 ('+row.childCount+')'">
+                                        <i class="material-icons">{{ expanded[row.id] ? 'expand_more' : 'chevron_right' }}</i>
+                                    </button>
+                                    <button class="hx-name" @click="choose(row.id)" :title="row.name+'（根零件 · '+row.childCount+' 个模型 · 格 '+row.position+' · 可直接从右侧拖入模型）'">
+                                        <i class="material-icons">{{ row.icon }}</i><span>{{ row.name }}</span>
+                                        <small v-if="row.reusedCount" class="hx-count" :title="'已在上方复用 '+row.reusedCount+' 次'">×{{ row.reusedCount+1 }}</small>
+                                        <small v-else class="hx-pos">{{ row.childCount }}</small>
+                                    </button>
+                                    <button v-if="!readOnly" class="hx-add-reuse" @click.stop="reuse(row.id)" title="在上方复用此零件并摆放位置"><i class="material-icons">add_circle_outline</i></button>
+                                    <button v-if="!readOnly" @click.stop="inspectItem(row.id,'part')" title="编辑根零件属性与可视属性"><i class="material-icons">settings</i></button>
+                                    <button v-if="!readOnly" @click.stop="menu($event,row.id)" title="更多操作"><i class="material-icons">more_horiz</i></button>
+                                </div>
+                                <div v-if="expanded[row.id]" :key="row.key+'-children'" class="hx-children">
+                                    <div v-for="child in row.children" :key="child.id" class="hx-child-row">
+                                        <button class="hx-name" @click="selectChild(child.id)" :title="'选中「'+child.name+'」'">
+                                            <i class="material-icons">{{ child.icon }}</i><span>{{ child.name }}</span>
+                                            <small v-if="child.count" class="hx-pos">{{ child.count }}</small>
+                                        </button>
+                                        <button v-if="!readOnly" class="hx-eject" @click.stop="ejectChild(row.id,child.id)" title="移出此零件（退回右侧大纲顶层）">
+                                            <i class="material-icons">close</i>
+                                        </button>
+                                    </div>
+                                    <p v-if="!row.children.length">空零件 · 直接从右侧大纲把模型拖到上方行名即可加入</p>
+                                </div>
+                            </template>
+                            <p v-if="!rootRows.length">新建、导入，或直接把右侧大纲的模型拖到这里创建注册零件。</p>
+                            <p v-else-if="!filteredRoots.length">未找到注册零件</p>
+                        </div>
+                        <div class="hx-line hx-foot" v-if="legacy && !readOnly">
+                            <span class="hx-clip">检测到 {{ legacyCount }} 件相同旧版零件</span>
+                            <button class="hx-link" @click="link" title="关联相同的旧版零件（第 1 件为根零件，其余进入上方复用）">关联 {{ legacyCount }} 件</button>
+                        </div>
                     </div>
                   </template>
-                  <template v-else-if="current">
+                  <template v-else-if="active">
                     <div class="hx-line">
-                        <button @click="close" title="返回"><i class="material-icons">arrow_back</i></button>
-                        <b class="hx-clip">{{ current.name }}</b>
-                        <button @click="locate" title="调整基准方块"><i class="material-icons">my_location</i>基准</button>
+                        <button @click="close" title="返回双大纲"><i class="material-icons">arrow_back</i></button>
+                        <b class="hx-clip">{{ activeName }}</b>
+                        <button v-if="!activeReused" @click="locate" title="调整基准方块"><i class="material-icons">my_location</i>基准</button>
                     </div>
-                    <div class="hx-line hx-tabs">
+                    <div v-if="!activeReused" class="hx-line hx-tabs">
                         <button class="hx-wide" :class="{'hx-current':inspector==='part'}" @click="inspect('part')">零件属性</button>
                         <button class="hx-wide" :class="{'hx-current':inspector==='instance'}" @click="inspect('instance')">实例位置</button>
+                    </div>
+                    <div v-else class="hx-readonly-banner">
+                        <span class="hx-clip">复用件不可改模型与属性</span>
+                        <button class="hx-link" @click="goRoot(activeRootId)">编辑根零件</button>
                     </div>
                     <div v-if="problem" class="hx-notice hx-problem" role="alert" @click="problem=''">{{ problem }}</div>
                     <div v-else-if="legacy && inspector==='part'" class="hx-line hx-notice">
                         <span class="hx-clip">仅修改当前件</span>
-                        <button class="hx-link" @click="link" title="将这组旧版零件设为关联实例，可撤销">关联 {{ current.items.length }} 件</button>
+                        <button class="hx-link" @click="link" title="将这组旧版零件设为关联实例，可撤销">关联 {{ legacyCount }} 件</button>
                     </div>
-                    <div v-else class="hx-notice">{{ inspector==='part' && affected>1 ? '同步 '+affected+' 件' : '仅当前件' }} · 即时生效 · Ctrl+Z 撤销</div>
+                    <div v-else class="hx-notice">{{ inspector==='part' && affected>1 ? '根零件 · 同步 '+(affected-1)+' 个复用件' : '仅当前实例位置' }} · 即时生效 · Ctrl+Z 撤销</div>
                     <div class="hx-items" :key="inspector" @keydown.esc="close">
                         <details v-for="(section,index) in groups" :key="section.name" :open="index===0">
                             <summary><i class="material-icons">chevron_right</i>{{ section.name }}</summary>
@@ -1600,10 +2110,11 @@
                 </div>`
             }
         });
+        installLeftNav();
         installViewport();
         for (const [event,fn] of Object.entries(viewEvents)) Blockbench.on(event,fn);
         Codecs.project.on('parsed',resetView);
-        updateInterfacePanels();
+        syncLeftSidebar();
         refreshParts();
     }
     function definitionFields(s) {
@@ -1634,38 +2145,21 @@
         };
     }
     function configure() {
+        const loose = selectNodesRaw();
+        if (loose.length) return createPartFromNodes(loose);
         const selected = activePart() || selectedRoot();
         if (selected) return openInspector(selected);
-        const nodes = Outliner.root.filter(n => n.selected);
-        check(nodes.length, '请先选中大纲顶层的模型或组');
-        check(!nodes.some(n => n.hexie_part), '请单独选择一个已有零件，或选择尚未定义的模型');
-        for (const node of nodes) walk(node, checkModel);
-        ask('edit','将模型定义为随心导零件',{
-            name:{label:'零件名', type:'text',value:nodes[0].name || '零件'},
-            xyz:vec('基准格 XYZ（不移动模型）',nextCell()),
-            ...definitionFields(defaults)
-        }, ({name,xyz,...values}) => {
-            checkFree([xyz]);
-            check(name.trim(),'请填写零件名');
-            const data = settings(values);
-            change('定义随心导零件',[],remember => {
-                const group = new Group({name:name.trim(),origin:mul(xyz,16)}).init();
-                remember(group);
-                for (const node of nodes) node.addTo(group);
-                identify(group,data);
-                return group;
-            });
-        });
+        check(false, '请先在右侧大纲选中要归为零件的模型或组，或直接拖入左侧下栏');
     }
     function place() {
         const all = parts();
         check(all.length, '请先定义或导入一个零件');
         const reference = activePart() || selectedRoot() || all[0];
-        const choices = Object.fromEntries(all.map(g => [g.uuid, g.name + '  (' + cellOf(g).join(', ') + ')']));
+        const choices = Object.fromEntries(all.map(g => [g.uuid, (isReused(g)?'[复用] ':'[根] ') + g.name + '  (' + cellOf(g).join(', ') + ')']));
         const repeat = f => f?.mode === 'array';
-        ask('place','放置随心导零件', {
+        ask('place','放置 / 阵列复用零件', {
             source: select('源零件',choices,reference.uuid),
-            mode: select('放置方式',{copy:'放置关联实例',array:'线性阵列',move:'移动当前实例'},'copy'),
+            mode: select('放置方式',{copy:'放置复用实例',array:'线性阵列复用',move:'移动当前实例'},'copy'),
             relative: select('坐标基准', {absolute:'装配体原点',selected:'相对 ' + reference.name},'absolute'),
             target: vec('首件位置 / 偏移（格）', nextCell()),
             count: num('新增件数',3,1,256,1,repeat),
@@ -1723,6 +2217,7 @@
                     translate(model.groups || []);
                     for (const el of model.elements) {
                         el.origin = add(el.origin || ZERO,offset);
+                        el.locked = false;
                         if (el.type === 'cube') {
                             el.from = add(el.from,offset);
                             el.to = add(el.to,offset);
@@ -1731,11 +2226,11 @@
                     const uuid = guid();
                     if (saved) {
                         saved.name = name.trim();
-                        saved.hexie_part = JSON.stringify({...read(saved),definition:guid(),label:saved.name});
+                        saved.hexie_part = JSON.stringify({...read(saved),definition:guid(),label:saved.name,reused:false});
                         saved.uuid = model.outliner[0].uuid = uuid;
                     } else {
                         model.groups ||= [];
-                        model.groups.push({uuid,name:name.trim(),origin:mul(target,16),hexie_part:JSON.stringify({...defaults,definition:guid(),label:name.trim()})});
+                        model.groups.push({uuid,name:name.trim(),origin:mul(target,16),hexie_part:JSON.stringify({...defaults,definition:guid(),label:name.trim(),reused:false})});
                         model.outliner = [{uuid,children:model.outliner}];
                     }
                     // This is a model import. Animations and display settings are project-level.
@@ -1746,6 +2241,7 @@
                     const group = Group.all.find(g => g.uuid === uuid);
                     check(group?.children.length, '未找到导入的模型，请撤销导入后检查大纲');
                     Canvas.updateAll();
+                    setLeftTab('hexie');
                     focusPart(group);
                 });
             }));
@@ -2021,7 +2517,7 @@
     }
     function startVisual(tool) {
         const g=activePart();
-        if (!g || !strip || !Modes.edit || partPanel.inside_vue.inspector!=='part') return;
+        if (!g || isReused(g) || !strip || !Modes.edit || partPanel.inside_vue.inspector!=='part') return;
         const s=read(g),q=yawOf(g);
         const same=visual?.g===g && visual.tool===tool;
         const playing=same && strip.playing, selected=same ? visual.selected : 'joint';
@@ -2373,6 +2869,7 @@
         }
     }
     function clearViewport() {
+        clearOutlinerDrag();
         endVisual();
         cancelDraft();
         removeGizmo();
@@ -2384,13 +2881,16 @@
         const g = activePart();
         if (!strip) return;
         if (!g || !Modes.edit) return clearViewport();
+        const reused = isReused(g);
         strip.visible = true;
-        strip.mode = view().mode;
+        strip.reused = reused;
+        strip.rootId = rootOf(g).uuid;
+        strip.mode = reused ? 'assembly' : view().mode;
         strip.dim = view().dim;
         strip.count = family(g).length;
         strip.canRotate = metaOf(g).allowRotate !== false;
         strip.canFlip = metaOf(g).allowFlip !== false;
-        if (view().mode === 'edit') {
+        if (strip.mode === 'edit') {
             removeGizmo();
             if (view().dim) dimOthers(g);
             return;
@@ -2415,6 +2915,9 @@
     function setMode(mode) {
         const g = activePart();
         check(g,'先点选一个零件');
+        if (isReused(g) && mode !== 'assembly') {
+            check(false,'复用零件仅可调整位置与朝向，修改请前往下栏的对应根零件');
+        }
         if (mode !== 'edit') {
             cellOf(g);
             yawOf(g);
@@ -2480,6 +2983,7 @@
         event.preventDefault();
     }
     function keyDown(e) {
+        if (outlinerDrag && e.key==='Escape') { clearOutlinerDrag(); return; }
         if (!inWorkspace() || !Modes.edit || !activePart() || e.altKey || e.isComposing) return;
         if (document.querySelector('dialog[open], .contextMenu') || e.target.closest?.('[contenteditable=true]')) return;
         if (e.target.closest?.('.hx-num input,.hx-moving')) return;
@@ -2542,18 +3046,105 @@
         });
         return result;
     }
+    function hitPart(preview,e) {
+        const hit = preview.raycast?.(e);
+        if (hit?.element) {
+            const g = topLevel(hit.element);
+            if (isPart(g)) return g;
+        }
+        // Fallback raycast so locked reused instances remain selectable in assembly mode.
+        const meshes = [], owner = new Map();
+        for (const g of parts()) {
+            if (g.visibility === false) continue;
+            walk(g,n => {
+                if (n.visibility === false) return;
+                if ((n instanceof Cube || n instanceof Mesh) && n.mesh?.isMesh) {
+                    meshes.push(n.mesh);
+                    owner.set(n.mesh,g);
+                }
+            });
+        }
+        if (!meshes.length) return null;
+        const ray = rayFor(preview,e);
+        const caster = new THREE.Raycaster(ray.origin,ray.direction);
+        caster.layers.mask = -1;
+        const found = caster.intersectObjects(meshes,false)[0];
+        return found ? owner.get(found.object) || null : null;
+    }
+    let outlinerDrag = null;
+    function clearOutlinerDrag() {
+        outlinerDrag = null;
+        if (partPanel?.inside_vue) partPanel.inside_vue.dropTarget = null;
+    }
+    function findOutlinerNode(el) {
+        let cur = el?.closest?.('[id]');
+        while (cur && cur.id !== 'cubes_list' && cur.id !== 'outliner' && cur.id !== 'panel_outliner') {
+            const node = findNodeById(cur.id);
+            if (node && (node instanceof Cube || node instanceof Mesh || node instanceof Group)) return node;
+            cur = cur.parentElement?.closest?.('[id]');
+        }
+        return null;
+    }
+    function resolveDraggedNodes(startNode) {
+        const selected = [...Group.multi_selected,...Outliner.selected];
+        const inSelection = startNode && (selected.includes(startNode) || Group.first_selected === startNode);
+        const raw = inSelection ? selected : (startNode ? [startNode] : selected);
+        return pruneTopNodes(raw);
+    }
+    function rectContains(rect, x, y) {
+        return rect && rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    }
+    function hitDropTarget(e, count) {
+        const vm = partPanel?.inside_vue;
+        if (!vm || leftTab !== 'hexie' || vm.inspector || !Modes.edit || !vm.$el) return null;
+        const x = e.clientX, y = e.clientY;
+        if (!rectContains(vm.$el.getBoundingClientRect(),x,y)) return null;
+        for (const rowEl of vm.$el.querySelectorAll?.('.hx-root-row[data-part-id]') || []) {
+            if (rectContains(rowEl.getBoundingClientRect(),x,y)) {
+                const id = rowEl.getAttribute('data-part-id');
+                const g = parts().find(m => m.uuid === id && !isReused(m));
+                if (g) return {kind:'root',id,name:labelOf(g),count};
+            }
+        }
+        const reusedPane = vm.$el.querySelector?.('.hx-reused-pane');
+        if (reusedPane && rectContains(reusedPane.getBoundingClientRect(),x,y)) return {kind:'deny',count};
+        const rootPane = vm.$el.querySelector?.('.hx-root-pane');
+        if (rootPane && rectContains(rootPane.getBoundingClientRect(),x,y)) return {kind:'new-root',count};
+        return null;
+    }
+    function handleOutlinerDrop(nodes, target) {
+        if (!target || !nodes.length) return;
+        if (target.kind === 'deny') {
+            Blockbench.showQuickMessage('复用零件不可修改，请将模型拖入下栏的注册根零件',4000);
+            return;
+        }
+        if (target.kind === 'root') {
+            const root = parts().find(g => g.uuid === target.id && !isReused(g));
+            if (root) adoptNodesIntoPart(nodes,root);
+            return;
+        }
+        if (target.kind === 'new-root') createPartFromNodes(nodes);
+    }
     function pointerDown(e) {
+        if (inWorkspace() && Modes.edit && e.button===0 && !e.altKey
+            && e.target?.closest?.('#cubes_list, #panel_outliner')
+            && !e.target.closest?.('button, input, select, .icon_open_state, .outliner_toggle, .outliner_header, .tool')) {
+            const startNode = findOutlinerNode(e.target);
+            if (startNode) {
+                outlinerDrag = {id:e.pointerId,x:e.clientX,y:e.clientY,startNode,active:false,nodes:[],target:null};
+            }
+        }
         if (!(gizmo || visual) || !inWorkspace() || !activePart() || e.button!==0 || e.altKey) return;
         const preview = previewAt(e);
         if (!preview) return;
         if (visual) {
             if (strip.picking) { capture(e); commitPick(preview,e); return; }
             if (!startVisualDrag(preview,e)) {
-                const target=topLevel(preview.raycast?.(e)?.element);
-                if (isPart(target)) capture(e);
-                if (isPart(target) && target!==visual.g) {
+                const target=hitPart(preview,e);
+                if (target) capture(e);
+                if (target && target!==visual.g) {
                     focusPart(target);
-                    openInspector(target);
+                    if (!isReused(target)) openInspector(target,'part');
                 }
             }
             return;
@@ -2574,14 +3165,24 @@
             if (draft) draft.following = false;
             return;
         }
-        const hit = preview.raycast(e);
-        if (!hit?.element) return;
+        const g = hitPart(preview,e);
+        if (!g) return;
         capture(e);
         if (view().mode==='anchor' || draft) return;
-        const g = topLevel(hit.element);
-        if (isPart(g)) focusPart(g);
+        focusPart(g,true);
     }
     function pointerMove(e) {
+        if (outlinerDrag && outlinerDrag.id===e.pointerId) {
+            if (!outlinerDrag.active) {
+                if (Math.hypot(e.clientX-outlinerDrag.x,e.clientY-outlinerDrag.y) < 6) return;
+                outlinerDrag.active = true;
+                outlinerDrag.nodes = resolveDraggedNodes(outlinerDrag.startNode);
+            }
+            const target = outlinerDrag.nodes.length ? hitDropTarget(e,outlinerDrag.nodes.length) : null;
+            outlinerDrag.target = target;
+            if (partPanel?.inside_vue) partPanel.inside_vue.dropTarget = target;
+            return;
+        }
         if (visualDrag) return moveVisual(e);
         if (visual) return hoverVisual(e);
         if (drag) {
@@ -2604,16 +3205,44 @@
         }
     }
     function pointerUp(e) {
+        if (outlinerDrag && outlinerDrag.id===e.pointerId) {
+            const pending = outlinerDrag;
+            clearOutlinerDrag();
+            if (e.type!=='pointercancel' && pending.active && pending.target && pending.nodes.length) {
+                const {nodes,target} = pending;
+                setTimeout(guarded(()=>handleOutlinerDrop(nodes,target)),0);
+            }
+            return;
+        }
         if (visualDrag && visualDrag.id===e.pointerId) return finishVisual(e,e.type==='pointercancel');
         if (drag) { capture(e); drag = null; }
     }
+    function dragOver(e) {
+        if (!outlinerDrag) return;
+        if (!outlinerDrag.active) {
+            outlinerDrag.active = true;
+            outlinerDrag.nodes = resolveDraggedNodes(outlinerDrag.startNode);
+        }
+        const target = outlinerDrag.nodes.length ? hitDropTarget(e,outlinerDrag.nodes.length) : null;
+        outlinerDrag.target = target;
+        if (partPanel?.inside_vue) partPanel.inside_vue.dropTarget = target;
+        if (target) e.preventDefault();
+    }
+    function dropOutliner(e) {
+        if (!outlinerDrag?.target) return;
+        e.preventDefault();
+        const {nodes,target} = outlinerDrag;
+        clearOutlinerDrag();
+        handleOutlinerDrop(nodes,target);
+    }
     const listeners = {pointerdown:guarded(pointerDown),pointermove:guarded(pointerMove),pointerup:pointerUp,
-        pointercancel:pointerUp,keydown:guarded(keyDown)};
+        pointercancel:pointerUp,dragover:guarded(dragOver),drop:guarded(dropOutliner),dragend:clearOutlinerDrag,
+        keydown:guarded(keyDown)};
     function installViewport() {
         if (typeof document === 'undefined') return;
         strip = new Vue({
             components:{'hx-number':numberControl},
-            data:{visible:false,mode:'edit',xyz:[0,0,0],error:'',pending:'',count:0,dim:false,canRotate:true,canFlip:true,
+            data:{visible:false,reused:false,rootId:'',mode:'edit',xyz:[0,0,0],error:'',pending:'',count:0,dim:false,canRotate:true,canFlip:true,
                 tool:'',picking:false,playing:false,progress:0,measure:'',warning:'',point:'joint',values:{},
                 directions:AXES,boxes:{none:'无碰撞',cell:'基准格',bounds:'贴合模型',custom:'自定义'},
                 doors:{sliding:'平移门',plug:'塞拉门',folding:'折叠门'},
@@ -2636,6 +3265,7 @@
             methods:{
                 set:guarded(setMode),cancel:discard,commit:guarded(confirmDraft),reset:guarded(resetAnchor),
                 properties:guarded(()=>openInspector(activePart())),exit:closeInspector,
+                editRoot:guarded(()=>editRootPart(strip.rootId)),
                 choose:guarded(chooseVisual),change:guarded(setVisualValue),choosePoint:selectPoint,
                 seek:seekDoor,play:playDoor,surface:guarded(updateSurface),pick:guarded(pickTool),
                 reverse:guarded(()=>setVisualValue('direction',reverseAxis(visual.s.direction))),
@@ -2650,16 +3280,20 @@
             template:`<div class="hx-hud" v-show="visible">
               <div class="hx-modes" @pointerdown.stop @mousedown.stop @dblclick.stop>
                 <button :class="{'hx-current':mode==='assembly'}" @click="set('assembly')">装配</button>
-                <button :class="{'hx-current':mode==='edit' && !tool}" @click="set('edit')">编辑零件</button>
-                <button :class="{'hx-current':!!tool}" @click="properties">可视属性</button>
-                <button :class="{'hx-current':mode==='anchor'}" @click="set('anchor')">调整基准</button>
+                <button :disabled="reused" :class="{'hx-current':mode==='edit' && !tool}" @click="set('edit')" :title="reused?'复用零件不可编辑，请编辑根零件':'编辑根零件几何与 UV'">编辑零件</button>
+                <button :disabled="reused" :class="{'hx-current':!!tool}" @click="properties" :title="reused?'复用零件不可改属性，请编辑根零件':'编辑根零件可视属性'">可视属性</button>
+                <button :disabled="reused" :class="{'hx-current':mode==='anchor'}" @click="set('anchor')" :title="reused?'复用零件不可调基准，请编辑根零件':'调整根零件基准格'">调整基准</button>
+                <template v-if="reused">
+                    <small class="hx-cut">复用件 · 仅可移动</small>
+                    <button @click="editRoot" title="切换到对应根零件进行模型与属性编辑"><i class="material-icons">edit</i>编辑根零件</button>
+                </template>
                 <template v-if="mode==='edit'">
-                    <small v-if="count>1" class="hx-cut">联动 {{ count }} 件</small>
+                    <small v-if="count>1" class="hx-cut">根零件 · 同步 {{ count-1 }} 个复用件</small>
                     <button @click="toggle" :class="{'hx-current':dim}" title="淡化其他实例"><i class="material-icons">tonality</i></button>
                 </template>
                 <template v-else>
                     <small v-if="mode==='anchor'" class="hx-cut">基准 · {{ count }} 件</small>
-                    <small v-if="pending==='linked' || pending==='independent'" class="hx-cut">{{ pending==='linked'?'关联放置':'独立副本' }}</small>
+                    <small v-if="pending==='linked' || pending==='independent'" class="hx-cut">{{ pending==='linked'?'复用放置':'独立根零件' }}</small>
                     <hx-number v-for="(v,i) in xyz" :key="i" :axis="'XYZ'[i]" :label="'格坐标 '+'XYZ'[i]"
                         :value="v" :integer="true" :step="1" @preview="update(i,$event)" @commit="update(i,$event)"
                         @abort="update(i,$event)" @invalid="error=$event"/>
@@ -2807,18 +3441,20 @@
             action('new','新建随心导装配体','create_new_folder',() => {
                 newProject(Formats.free);
                 Project.name = '随心导装配体';
-                Blockbench.showQuickMessage('在大纲上方的「随心导 · 零件」面板中新建或导入零件',5000);
+                setLeftTab('hexie');
+                Blockbench.showQuickMessage('在左侧「随心导」标签页下栏新建或导入注册零件',5000);
             }, () => true);
-            action('blank','新建零件…','add',newPart);
-            action('import','导入模型为零件…','file_open',importPart);
+            action('blank','新建注册零件…','add',newPart);
+            action('import','导入模型为注册零件…','file_open',importPart);
             action('edit','定义 / 编辑零件…','tune',configure);
-            action('place','放置 / 阵列零件…','view_module',place);
+            action('place','放置 / 阵列复用…','view_module',place);
             const focused = () => !!Project && Modes.edit && !!activePart();
+            action('reuse','复用当前零件','add_circle_outline',()=>reuseRoot(activePart()?.uuid),focused);
             action('copy','复制当前实例','content_copy',copyInstance,focused);
-            action('paste','粘贴关联实例','content_paste',pasteInstance,()=>focused() && !!view().clipboard);
-            action('duplicate','创建独立副本','file_copy',()=>startPlacement(true),focused);
-            action('detach','使当前实例独立','link_off',()=>detach(activePart()),()=>focused() && family(activePart()).length>1);
-            action('pose','当前实例属性','place',()=>openInspector(activePart(),'instance'),focused);
+            action('paste','粘贴复用实例','content_paste',pasteInstance,()=>focused() && !!view().clipboard);
+            action('duplicate','创建独立根零件副本','file_copy',()=>startPlacement(true),focused);
+            action('detach','使复用实例独立为根零件','link_off',()=>detach(activePart()),()=>focused() && isReused(activePart()));
+            action('pose','当前实例位置与朝向','place',()=>openInspector(activePart(),'instance'),focused);
             action('anchors','显示 / 隐藏基准格','select_all',() => {
                 showAnchors = !showAnchors;
                 refreshAnchors();
@@ -2835,6 +3471,7 @@
             restorePanels();
             closeInspector();
             removeViewport();
+            removeLeftNav();
             partPanel.inside_vue.$destroy();
             partPanel.delete();
             partStyle.delete();
