@@ -1411,6 +1411,7 @@
             views.set(Project,{
                 id:undefined, mode:'edit', allTextures:false,
                 unselectedOpacity:1, showGrid:false, showColliders:false, previewSurface:false,
+                carriagePreview:false,
                 onlyActiveRootReused:false, dockCollapsed:false, dockWidth:228,
                 subKind:'', subId:'', kfIndex:-1, doorProgress:0, doorPlaying:false,
                 clipboard:null
@@ -2125,6 +2126,7 @@
     }
     function refreshParts(selectTexture = false) {
         if (!inWorkspace()) {
+            restoreCarriagePreview();
             clearViewport();
             restorePanels();
             syncLeftSidebar();
@@ -2183,6 +2185,7 @@
         vm.activeRootName = group ? labelOf(rootOf(group)) : '';
         vm.allTextures = state.allTextures;
         vm.onlyActiveRootReused = state.onlyActiveRootReused;
+        vm.carriagePreview = state.carriagePreview;
         vm.subKind = state.subKind;
         vm.subId = state.subId;
         vm.kfIndex = state.kfIndex;
@@ -2286,6 +2289,7 @@
         displayedProject = Project;
         syncLeftSidebar();
         refreshViewport();
+        syncCarriagePreview();
     }
     function focusPart(group, fromViewport = false) {
         if (!inWorkspace() || changingView) return;
@@ -2390,7 +2394,7 @@
         load_undo_save() { legacyRows = new WeakMap(); resetView(); },
         undo:resetView, redo:resetView, select_project:resetView, select_mode:resetView,
         update_selection:followSelection,
-        unselect_project() { editing = null; displayedProject = null; isolatedTextures = false; clearViewport(); syncLeftSidebar(); syncRightHost(); },
+        unselect_project() { editing = null; displayedProject = null; isolatedTextures = false; restoreCarriagePreview(); clearViewport(); syncLeftSidebar(); syncRightHost(); },
         add_texture() {
             if (!ownEdit && activePart() && !isReused(activePart()) && !(editing && Undo.current_save)) {
                 view().allTextures = true;
@@ -2821,7 +2825,7 @@
             component:{
                 name:'hexie-parts',components:{'hx-number':numberControl},
                 data() { return {reusedRows:[],rootRows:[],active:'',activeReused:false,activeRootId:'',activeName:'',activeRootName:'',
-                    count:0,affected:1,mode:'edit',allTextures:false,onlyActiveRootReused:false,
+                    count:0,affected:1,mode:'edit',allTextures:false,onlyActiveRootReused:false,carriagePreview:false,
                     subKind:'',subId:'',kfIndex:-1,doorPlaying:false,reusedQuery:'',rootQuery:'',readOnly:false,
                     splitRatio:0.44,resizing:null,expanded:{},dropTarget:null,
                     renaming:null,renameText:'',lastClick:{key:'',time:0}}; },
@@ -2969,6 +2973,18 @@
                         view().onlyActiveRootReused = !view().onlyActiveRootReused;
                         this.onlyActiveRootReused = view().onlyActiveRootReused;
                     },
+                    toggleCarriagePreview() {
+                        const st = view();
+                        st.carriagePreview = !st.carriagePreview;
+                        this.carriagePreview = st.carriagePreview;
+                        syncCarriagePreview();
+                        if (st.carriagePreview) {
+                            const exported = parts().filter(g => g.export !== false).length;
+                            Blockbench.showQuickMessage(exported ? '车厢预览：仅显示将导出到 .crh 的 ' + exported + ' 个随心导零件' : '车厢预览：当前暂无可导出的随心导零件', 3500);
+                        } else {
+                            Blockbench.showQuickMessage('已退出车厢预览，恢复显示全部模型');
+                        }
+                    },
                     menu:guarded(partMenu),link:guarded(linkLegacy),
                     startSplit(e) {
                         if (e.button !== 0) return;
@@ -2996,7 +3012,7 @@
                         <div class="hx-pane-head">
                             <div class="hx-pane-title"><i class="material-icons">content_copy</i><span>复用零件</span><small>({{ filteredReused.length }}<template v-if="filteredReused.length!==reusedRows.length">/{{ reusedRows.length }}</template>)</small></div>
                             <button v-if="reusedRows.length" @click="toggleFilterReused" :class="{'hx-current':onlyActiveRootReused}" title="仅显示当前选中根零件的复用实例"><i class="material-icons">filter_alt</i></button>
-                            <button @click="choose('')" title="装配体总览" :class="{'hx-current':!active}"><i class="material-icons">train</i></button>
+                            <button @click="toggleCarriagePreview" :class="{'hx-current':carriagePreview}" :title="carriagePreview ? '退出车厢预览（恢复显示全部模型）' : '车厢预览：仅显示实际会导出到 .crh 的随心导零件'"><i class="material-icons">train</i></button>
                             <button v-if="!readOnly && rootRows.length" @click="place" title="批量放置 / 阵列复用"><i class="material-icons">view_module</i></button>
                         </div>
                         <div v-if="dropTarget && dropTarget.kind==='deny'" class="hx-drop-banner hx-deny">复用零件不可修改 · 请拖入下栏注册根零件</div>
@@ -3317,7 +3333,7 @@
     }
     function clearOverlay(v) {
         v.overlay.traverse(obj=>{
-            if (obj.geometry) obj.geometry.dispose();
+            if (obj.geometry && !obj.userData?.sharedGeometry) obj.geometry.dispose();
             if (obj.material) obj.material.dispose();
         });
         v.overlay.clear();
@@ -3460,6 +3476,38 @@
         visualObject(v, new THREE.LineSegments(new THREE.EdgesGeometry(geometry), new THREE.LineBasicMaterial({
             color, opacity: 1
         })), center, 1099);
+        // Highlight every visible mesh belonging to this root part so alignment is effortless
+        if (v.g.mesh) {
+            Project.model_3d.updateMatrixWorld?.(true);
+            v.g.mesh.updateWorldMatrix?.(true, true);
+            const invRoot = Project.model_3d.matrixWorld.clone().invert();
+            const applyLocal = (obj, mat) => {
+                obj.matrixAutoUpdate = false;
+                if (typeof obj.matrix.copy === 'function') obj.matrix.copy(mat);
+                else obj.matrix = mat;
+                obj.matrixWorldNeedsUpdate = true;
+            };
+            walk(v.g, n => {
+                if (n instanceof Group || n.visibility === false || n.export === false || !n.mesh?.geometry) return;
+                const localMat = invRoot.clone().multiply(n.mesh.matrixWorld);
+                const tint = visualObject(v, new THREE.Mesh(n.mesh.geometry, new THREE.MeshBasicMaterial({
+                    color: 0xffe055, opacity: 0.22, side: THREE.DoubleSide
+                })), null, 1095);
+                tint.userData.sharedGeometry = true;
+                applyLocal(tint, localMat);
+                const wire = visualObject(v, new THREE.LineSegments(new THREE.EdgesGeometry(n.mesh.geometry, 25),
+                    new THREE.LineBasicMaterial({color: 0xffdd44, opacity: 0.95})), null, 1096);
+                applyLocal(wire, localMat.clone());
+            });
+            if (v.bounds) {
+                const mc = modelCenter(v);
+                if (mc.distanceTo ? mc.distanceTo(center) > 4 : mc.clone().sub(center).length() > 4) {
+                    line(v, [center, mc], 0xffdd44, 0.78, 1097);
+                    visualObject(v, new THREE.Mesh(new THREE.SphereGeometry(0.9, 10, 8),
+                        new THREE.MeshBasicMaterial({color: 0xffdd44, opacity: 0.95})), mc, 1098);
+                }
+            }
+        }
         axesAt(v, center, 'anchor');
         if (v.anchorError && rightDock) rightDock.warning = v.anchorError;
     }
@@ -3708,10 +3756,10 @@
     }
     function sizeHandles(v) {
         if (v.axes.root.visible) {
-            const length = 68 * worldPerPixel(v.axes.root.position);
+            const length = bbGizmoScale(v.axes.root.position);
             for (const arrow of v.axes.arrows) arrow.scale.setScalar(length);
         }
-        for (const h of v.handles) h.obj.scale.setScalar(worldPerPixel(h.point) * (h.key === 'face' ? 9 : 12));
+        for (const h of v.handles) h.obj.scale.setScalar(worldPerPixel(h.point) * (h.key === 'face' ? 10 : 12));
     }
     function visualFrame(now = Date.now()) {
         const v = visual;
@@ -4054,6 +4102,36 @@
     // native geometry or the undo stack until the user confirms the preview.
     let strip, draft, drag, gizmo, ghost;
     const faded = [];
+    const hiddenForCarriage = [];
+    function restoreCarriagePreview() {
+        for (const {mesh, wasVisible} of hiddenForCarriage.splice(0)) {
+            mesh.visible = wasVisible;
+        }
+    }
+    function syncCarriagePreview() {
+        restoreCarriagePreview();
+        if (!inWorkspace() || !view().carriagePreview) return;
+        const hideMesh = node => {
+            if (node.mesh && node.mesh.visible) {
+                hiddenForCarriage.push({mesh: node.mesh, wasVisible: true});
+                node.mesh.visible = false;
+            }
+        };
+        function visit(node, insideExportedPart) {
+            if (!node) return;
+            if (!insideExportedPart || node.export === false) {
+                walk(node, hideMesh);
+                return;
+            }
+            if (node instanceof Group) {
+                for (const c of node.children) visit(c, true);
+            }
+        }
+        for (const root of Outliner.root) {
+            const exported = isPart(root) && root.export !== false;
+            visit(root, exported);
+        }
+    }
     function restoreMaterials() {
         for (const {mesh,original,replacement} of faded.splice(0)) {
             if (mesh.material === replacement) mesh.material = original;
@@ -4089,9 +4167,13 @@
         const box = new THREE.BoxGeometry(16,16,16);
         const fill = new THREE.Mesh(box,new THREE.MeshBasicMaterial({transparent:true,opacity:0.14}));
         const edges = new THREE.LineSegments(new THREE.EdgesGeometry(box),new THREE.LineBasicMaterial());
-        const arrows = [0xe84545,0x47c45a,0x3e90ff].map((color,i) => {
+        const palette = typeof gizmo_colors !== 'undefined' && gizmo_colors
+            ? [gizmo_colors.r, gizmo_colors.g, gizmo_colors.b]
+            : [0xe84545, 0x47c45a, 0x3e90ff];
+        const arrows = palette.map((color,i) => {
             const dir = new THREE.Vector3().setComponent(i,1);
-            return new THREE.ArrowHelper(dir,new THREE.Vector3(),1,color,0.2,0.09);
+            // Match Blockbench TransformGizmo arrow cone (r=0.07 -> headWidth=0.14, height=0.2, centered at 1.0 -> tip at 1.1)
+            return new THREE.ArrowHelper(dir,new THREE.Vector3(),1.1,color,0.2,0.14);
         });
         root.add(fill,edges,...arrows);
         root.traverse(obj => {
@@ -4124,9 +4206,22 @@
             -point.clone().applyMatrix4(camera.matrixWorldInverse).z;
         return 2 * Math.max(0.001,depth) / (height * camera.projectionMatrix.elements[5]);
     }
+    function bbGizmoScale(point, preview = Preview.selected) {
+        if (preview && typeof preview.calculateControlScale === 'function') {
+            const world = point.clone();
+            Project?.model_3d?.localToWorld?.(world);
+            const ctrl = (typeof Settings !== 'undefined' && Settings.get?.('control_size'))
+                || globalThis.settings?.control_size?.value || 10;
+            return preview.calculateControlScale(world) * ctrl * 0.74;
+        }
+        return 110 * worldPerPixel(point, preview);
+    }
     function resizeGizmo() {
+        if (hiddenForCarriage.length) {
+            for (const {mesh} of hiddenForCarriage) mesh.visible = false;
+        }
         if (gizmo) {
-            const size = 84 * worldPerPixel(gizmo.root.position);
+            const size = bbGizmoScale(gizmo.root.position);
             for (const arrow of gizmo.arrows) arrow.scale.setScalar(size);
         }
         if (visual) visualFrame();
@@ -4388,9 +4483,15 @@
     }
     function rotateOrFlip(flip) {
         const g = activePart();
+        check(g, '请选择要操作的实例');
         const q = draft?.q ?? yawOf(g), half = draft?.half ?? read(g).half;
-        const options = flip ? {half:half==='bottom'?'top':'bottom'} : {q:(q+1)%4};
-        stage(draft?.xyz || cellOf(g),options);
+        const nextQ = flip ? q : (q + 1) % 4;
+        const nextHalf = flip ? (half === 'bottom' ? 'top' : 'bottom') : half;
+        if (draft && (draft.kind === 'linked' || draft.kind === 'independent')) {
+            stage(draft.xyz, {q: nextQ, half: nextHalf});
+            return;
+        }
+        setPose(g, cellOf(g), nextQ, nextHalf, read(g).open);
     }
     function discard() {
         cancelDraft();
@@ -4457,9 +4558,9 @@
         };
         const root = helper.root.position;
         const [x,y] = project(root.clone());
-        let best = 10, result = -1;
+        let best = 14, result = -1;
         helper.arrows.forEach((arrow,i) => {
-            const [ax,ay] = project(root.clone().setComponent(i,root.getComponent(i)+arrow.scale.y));
+            const [ax,ay] = project(root.clone().setComponent(i,root.getComponent(i)+arrow.scale.y*1.1));
             const dx=ax-x, dy=ay-y, length=dx*dx+dy*dy;
             if (length < 64) return;
             const u = Math.max(0.08,Math.min(1,((e.clientX-x)*dx+(e.clientY-y)*dy)/length));
@@ -4641,7 +4742,28 @@
             return;
         }
         if (visualDrag && visualDrag.id===e.pointerId) return finishVisual(e,e.type==='pointercancel');
-        if (drag) { capture(e); drag = null; }
+        if (drag) {
+            capture(e);
+            drag = null;
+            if (draft?.kind === 'move') {
+                const pending = draft;
+                if (e.type === 'pointercancel' || pending.error) {
+                    if (pending.error && e.type !== 'pointercancel') Blockbench.showQuickMessage(pending.error, 4500);
+                    cancelDraft();
+                    refreshViewport();
+                } else if (activePart() && pending.xyz.join(',') !== cellOf(activePart()).join(',')) {
+                    try { confirmDraft(); }
+                    catch (err) {
+                        Blockbench.showQuickMessage(err.message || String(err), 4500);
+                        cancelDraft();
+                        refreshViewport();
+                    }
+                } else {
+                    cancelDraft();
+                    refreshViewport();
+                }
+            }
+        }
     }
     function dragOver(e) {
         if (!outlinerDrag) return;
@@ -4680,11 +4802,26 @@
                 set:guarded(setMode), cancel:discard, commit:guarded(confirmDraft), reset:guarded(resetAnchor),
                 editRoot:guarded(()=>editRootPart(strip.rootId)),
                 turn:guarded(rotateOrFlip),
-                update:guarded(function(i, value) {
+                previewAxis:guarded(function(i, value) {
                     if (Number.isInteger(value)) {
                         const xyz = [...strip.xyz]; xyz[i] = value; stage(xyz, {following:false});
                     }
                 }),
+                commitAxis:guarded(function(i, value) {
+                    if (!Number.isInteger(value)) return;
+                    const g = activePart();
+                    if (!g) return;
+                    const xyz = [...strip.xyz]; xyz[i] = value;
+                    if (draft && (draft.kind === 'linked' || draft.kind === 'independent')) {
+                        stage(xyz, {following:false});
+                        confirmDraft();
+                        return;
+                    }
+                    setPose(g, xyz, yawOf(g), read(g).half, read(g).open);
+                }),
+                abortAxis() {
+                    if (draft?.kind === 'move') discard();
+                },
                 setUnselectedOpacity(val) {
                     const op = clamp(+val, 0, 1);
                     view().unselectedOpacity = op;
@@ -4723,12 +4860,11 @@
                 <template v-else>
                     <small v-if="pending==='linked' || pending==='independent'" class="hx-cut">{{ pending==='linked'?'复用放置':'独立根零件' }}</small>
                     <hx-number v-for="(v,i) in xyz" :key="i" :axis="'XYZ'[i]" :label="'格坐标 '+'XYZ'[i]"
-                        :value="v" :integer="true" :step="1" @preview="update(i,$event)" @commit="update(i,$event)"
-                        @abort="update(i,$event)" @invalid="error=$event"/>
+                        :value="v" :integer="true" :step="1" @preview="previewAxis(i,$event)" @commit="commitAxis(i,$event)"
+                        @abort="abortAxis" @invalid="error=$event"/>
                     <button v-if="canRotate" @click="turn(false)" title="顺时针 90°"><i class="material-icons">rotate_right</i></button>
                     <button v-if="canFlip" @click="turn(true)" title="上下翻转"><i class="material-icons">flip</i></button>
-                    <button v-if="pending" class="hx-current" @click="commit" title="确认 Enter"><i class="material-icons">done</i></button>
-                    <button v-if="pending" @click="cancel" title="取消 Esc"><i class="material-icons">close</i></button>
+                    <button v-if="pending==='linked' || pending==='independent'" @click="cancel" title="取消放置 Esc"><i class="material-icons">close</i></button>
                     <span v-if="error" class="hx-error">{{ error }}</span>
                 </template>
               </div>
@@ -5372,6 +5508,7 @@
         Blockbench.on('render_frame',resizeGizmo);
     }
     function removeViewport() {
+        restoreCarriagePreview();
         clearViewport();
         removeRightDock();
         if (!strip) return;
