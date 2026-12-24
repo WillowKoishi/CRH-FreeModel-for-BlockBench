@@ -13,11 +13,45 @@
     const MOTIONS = ['plug', 'sliding', 'folding'];
     const LAYERS = ['auto', 'opaque', 'cutout', 'glass'];
     const LAMPS = ['off', 'always', 'headlight', 'taillight'];
+    const MAX_COLLIDERS = 32;
+    const MAX_KEYFRAMES = 64;
+    const COUPLER_PRESETS = [
+        {id:'hexie:knuckle', name:'詹氏/通用'},
+        {id:'hexie:crh2_auto', name:'CRH2A密接'},
+        {id:'hexie:scharfenberg', name:'夏芬伯格'}
+    ];
+    const customCouplers = new Map();
+    function couplerEntries() {
+        const out = [...COUPLER_PRESETS];
+        for (const [id, name] of customCouplers) {
+            if (!out.some(e => e.id === id)) out.push({id, name});
+        }
+        return out;
+    }
+    function registerCouplerId(id) {
+        const cleanId = String(id || '').trim().toLowerCase();
+        if (!cleanId || COUPLER_PRESETS.some(e => e.id === cleanId)) return;
+        customCouplers.set(cleanId, cleanId);
+    }
+    function couplerLabel(id) {
+        const cleanId = String(id || 'hexie:knuckle').trim().toLowerCase();
+        return couplerEntries().find(e => e.id === cleanId)?.name || cleanId;
+    }
+    function nextCouplerId(id) {
+        const list = couplerEntries();
+        const cleanId = String(id || '').trim().toLowerCase();
+        const idx = list.findIndex(e => e.id === cleanId);
+        return list[(idx + 1) % list.length].id;
+    }
+    const FACING_LABELS = {north:'北', east:'东', south:'南', west:'西'};
+    const LAYER_LABELS = {auto:'默认', opaque:'不透明', cutout:'透明', glass:'玻璃'};
+    const LAMP_LABELS = {off:'关', always:'常亮', headlight:'前灯', taillight:'尾灯'};
     const defaults = {
         allowRotate:true, allowFlip:true, half: 'bottom', role: 'static', collision: 'none', low: ZERO, high: [1, 1, 1],
+        colliders: null,
         layer: 'auto', opacity: 0.6, lamp: 'off', intensity: 1.6,
         motion: 'sliding', direction: '+x', outward: '-z', travel: 0.85,
-        angle: 90, ticks: 20, pivot: ZERO, open: false,
+        angle: 90, ticks: 20, pivot: ZERO, open: false, keyframes: null,
         profile: 'hexie:knuckle', joint: [0, 0.5, 0], contact: [0, 0.5, -0.75], reach: 0.5
     };
     const add = (a, b) => a.map((v, i) => v + b[i]);
@@ -26,6 +60,13 @@
     const hash = bytes => createHash('sha256').update(bytes).digest('hex');
     const rotate = ([x, y, z], q) => [[x,y,z], [-z,y,x], [-x,y,-z], [z,y,-x]][q];
     const clean = n => Math.abs(n) < 1e-8 ? 0 : n;
+    function axisVec(key) {
+        const k = ordinal(AXES, key);
+        return ZERO.map((_, i) => i === (k >> 1) ? (k % 2 ? -1 : 1) : 0);
+    }
+    function shortId(prefix) {
+        return prefix + Math.random().toString(36).slice(2, 10);
+    }
     function check(ok, message) {
         if (!ok) throw new Error(message);
     }
@@ -46,6 +87,117 @@
         check(vector(v, label, -2147483648, 2147483647).every(Number.isInteger), label + ' 必须对齐到整格（16 个模型单位）');
         return v;
     }
+    function normalizeCollider(entry, index = 0) {
+        check(entry && typeof entry === 'object', '碰撞箱数据无效');
+        const low = vector(entry.low, '碰撞箱最小角', -12, 13);
+        const high = vector(entry.high, '碰撞箱最大角', -12, 13);
+        validateBox([...low, ...high]);
+        const id = typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim().slice(0, 192) : ('cb_' + (index + 1));
+        const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim().slice(0, 512) : ('碰撞箱_' + (index + 1));
+        return {id, name, low, high, enabled: entry.enabled !== false};
+    }
+    function normalizeKeyframe(frame) {
+        check(Array.isArray(frame) && frame.length === 7, '关键帧需要 7 个数值（时间、位置、旋转）');
+        const t = range(frame[0], 0, 1, '关键帧时间');
+        const pos = [1, 2, 3].map(i => range(frame[i], -16, 16, '关键帧位置'));
+        const rot = [4, 5, 6].map(i => range(frame[i], -720, 720, '关键帧旋转'));
+        return [clean(t), ...pos.map(clean), ...rot.map(clean)];
+    }
+    function sortKeyframes(frames) {
+        return frames.map((f, i) => ({f, i}))
+            .sort((a, b) => a.f[0] - b.f[0] || a.i - b.i)
+            .map(e => e.f);
+    }
+    function buildPresetFrames(s, startFrame = null) {
+        const base = startFrame ? [0, ...startFrame.slice(1)] : [0, ...ZERO, ...ZERO];
+        const move = axisVec(s.direction);
+        const out = axisVec(s.outward);
+        if (s.motion === 'plug') {
+            const plug = mul(out, 1 / 16);
+            const mid = [0.25, ...add(base.slice(1, 4), plug).map(clean), ...base.slice(4)];
+            const end = [1, ...add(add(base.slice(1, 4), plug), mul(move, s.travel)).map(clean), ...base.slice(4)];
+            return [base, mid, end];
+        }
+        if (s.motion === 'folding') {
+            const end = [1, ...base.slice(1, 4), ...add(base.slice(4), mul(move, s.angle)).map(clean)];
+            return [base, end];
+        }
+        const end = [1, ...add(base.slice(1, 4), mul(move, s.travel)).map(clean), ...base.slice(4)];
+        return [base, end];
+    }
+    function activeKeyframes(s) {
+        return Array.isArray(s.keyframes) && s.keyframes.length >= 2 ? s.keyframes : buildPresetFrames(s);
+    }
+    function extractTravel(s, frames) {
+        if (!Array.isArray(frames) || frames.length < 2) return s.travel || 0.85;
+        const ref = (s.motion === 'plug' && frames.length >= 3) ? frames[1] : frames[0];
+        const end = frames[frames.length - 1];
+        const len = Math.hypot(end[1] - ref[1], end[2] - ref[2], end[3] - ref[3]);
+        return len >= 0.05 ? +Math.min(16, Math.max(0.01, len)).toFixed(6) : (s.travel || 0.85);
+    }
+    function extractAngle(s, frames) {
+        if (!Array.isArray(frames) || frames.length < 2) return s.angle || 90;
+        const a = frames[0], b = frames[frames.length - 1];
+        const max = Math.max(Math.abs(b[4] - a[4]), Math.abs(b[5] - a[5]), Math.abs(b[6] - a[6]));
+        return max >= 1 ? +Math.min(360, Math.max(1, max)).toFixed(4) : (s.angle || 90);
+    }
+    function inferCouplerFacing(joint, contact, fallback = 0) {
+        const dx = contact[0] - joint[0], dz = contact[2] - joint[2];
+        if (Math.hypot(dx, dz) <= 0.05) return fallback;
+        return Math.abs(dz) >= Math.abs(dx) ? (dz < 0 ? 0 : 2) : (dx < 0 ? 3 : 1);
+    }
+    function alignCouplerFacing(s, targetFacingIdx) {
+        const cur = inferCouplerFacing(s.joint, s.contact, 0);
+        const steps = ((targetFacingIdx - cur) % 4 + 4) % 4;
+        if (steps === 0) return s;
+        const arm = sub(s.contact, s.joint);
+        const rot = rotate([arm[0], 0, arm[2]], steps);
+        const contact = [clean(+(s.joint[0] + rot[0]).toFixed(6)), s.contact[1], clean(+(s.joint[2] + rot[2]).toFixed(6))];
+        return {...s, contact};
+    }
+    function readSurface(node) {
+        if (!node?.hexie_surface) return null;
+        try {
+            const raw = JSON.parse(node.hexie_surface);
+            if (!raw || typeof raw !== 'object') return null;
+            const out = {};
+            if (LAYERS.includes(raw.layer)) out.layer = raw.layer;
+            if (Number.isFinite(raw.opacity)) out.opacity = Math.max(0.05, Math.min(1, raw.opacity));
+            if (LAMPS.includes(raw.lamp)) out.lamp = raw.lamp;
+            if (Number.isFinite(raw.intensity)) out.intensity = Math.max(1, Math.min(2.5, raw.intensity));
+            return Object.keys(out).length ? out : null;
+        } catch { return null; }
+    }
+    function effectiveSurface(node, rootGroup, rootSettings) {
+        const chain = [];
+        let cur = node;
+        while (cur && cur !== rootGroup && cur !== 'root') {
+            chain.unshift(cur);
+            cur = cur.parent;
+        }
+        const surf = {
+            layer: rootSettings.layer, opacity: rootSettings.opacity,
+            lamp: rootSettings.lamp, intensity: rootSettings.intensity,
+            inherited: true
+        };
+        for (const item of chain) {
+            const ov = readSurface(item);
+            if (!ov) continue;
+            if (ov.layer !== undefined) { surf.layer = ov.layer; surf.inherited = false; }
+            if (ov.opacity !== undefined) { surf.opacity = ov.opacity; surf.inherited = false; }
+            if (ov.lamp !== undefined) { surf.lamp = ov.lamp; surf.inherited = false; }
+            if (ov.intensity !== undefined) { surf.intensity = ov.intensity; surf.inherited = false; }
+        }
+        return surf;
+    }
+    function surfaceKey(surf) {
+        return [
+            surf.layer,
+            surf.layer === 'glass' ? +surf.opacity.toFixed(4) : 0.6,
+            surf.lamp,
+            surf.lamp !== 'off' ? +surf.intensity.toFixed(4) : 1.6
+        ].join('|');
+    }
     function settings(data) {
         const s = {...defaults, ...data};
         ordinal(ROLES, s.role);
@@ -55,7 +207,13 @@
         ordinal(['none', 'cell', 'bounds', 'custom'], s.collision);
         range(s.opacity, 0.05, 1, '玻璃不透明度');
         range(s.intensity, 1, 2.5, '亮度');
-        if (s.collision === 'custom') validateBox([...s.low, ...s.high]);
+        if (Array.isArray(s.colliders)) {
+            check(s.colliders.length <= MAX_COLLIDERS, '单件碰撞箱不能超过 ' + MAX_COLLIDERS + ' 个');
+            s.colliders = s.colliders.map((c, i) => normalizeCollider(c, i));
+        } else {
+            s.colliders = null;
+            if (s.collision === 'custom') validateBox([...s.low, ...s.high]);
+        }
         if (s.role === 'door') {
             ordinal(MOTIONS, s.motion);
             const d = ordinal(AXES, s.direction);
@@ -66,10 +224,17 @@
             range(s.ticks, 2, 200, '开门时长');
             check(Number.isInteger(s.ticks), '请填写整数游戏刻');
             vector(s.pivot, '门轴');
+            if (Array.isArray(s.keyframes)) {
+                check(s.keyframes.length >= 2 && s.keyframes.length <= MAX_KEYFRAMES, '车门关键帧数量应在 2 到 ' + MAX_KEYFRAMES + ' 之间');
+                s.keyframes = sortKeyframes(s.keyframes.map(normalizeKeyframe));
+            } else {
+                s.keyframes = null;
+            }
         }
         if (s.role === 'coupler') {
             check(typeof s.profile === 'string' && /^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(s.profile)
                 && s.profile.length <= 128, '请填写有效的车钩型号 ID');
+            registerCouplerId(s.profile);
             vector(s.joint, '车钩支点');
             vector(s.contact, '车钩接触点');
             range(s.reach, 0, 4, '车钩最大伸长');
@@ -186,10 +351,19 @@
             return {mesh: assets.add('WORKBENCH_MESH', gzipSync(w.bytes())), min: this.min, max: this.max};
         }
     }
-    function collectMesh(group, assets) {
+    function collectMesh(group, assets, rootSettings = null) {
         // With no asset sink this is a bounds query. It visits the same exported
         // triangles without encoding textures or allocating a mesh asset.
-        const part = assets ? new PartMesh() : new THREE.Box3();
+        const resolvedRoot = rootSettings || (group.hexie_part ? read(group) : defaults);
+        const rootKey = surfaceKey(resolvedRoot);
+        const buckets = assets ? new Map() : null;
+        const bounds = new THREE.Box3();
+        function bucketFor(el) {
+            const surf = effectiveSurface(el, group, resolvedRoot);
+            const key = surfaceKey(surf);
+            if (!buckets.has(key)) buckets.set(key, {surf, part: new PartMesh()});
+            return buckets.get(key).part;
+        }
         function visit(el) {
             if (el.export === false) return;
             if (el instanceof Group) {
@@ -212,6 +386,7 @@
             const pos = new THREE.Vector3(), n = new THREE.Vector3();
             const cube = el instanceof Cube;
             const faces = cube ? geo.faces.map(k => el.faces[k]) : Object.values(el.faces);
+            const part = assets ? bucketFor(el) : null;
             let start = 0;
             for (const face of faces) {
                 const length = cube ? 4 : face.vertices.length;
@@ -225,7 +400,8 @@
                     for (let j = 0; j < 3; j++) {
                         const k = geo.index.getX(start + j);
                         pos.fromBufferAttribute(position, k).applyMatrix4(matrix).multiplyScalar(1/16);
-                        if (!assets) { part.expandByPoint(pos); continue; }
+                        bounds.expandByPoint(pos);
+                        if (!assets) continue;
                         n.fromBufferAttribute(normal, k).applyMatrix3(normalMatrix).normalize();
                         vertices.push([pos.x, pos.y, pos.z, n.x, n.y, n.z, uv.getX(k), 1 - uv.getY(k)].map(clean));
                     }
@@ -237,12 +413,85 @@
         group.mesh.updateMatrixWorld(true);
         group.children.forEach(visit);
         if (!assets) {
-            check(!part.isEmpty(),'模型没有可见面');
-            return {min:part.min.toArray(),max:part.max.toArray()};
+            check(!bounds.isEmpty(),'模型没有可见面');
+            return {min:bounds.min.toArray(),max:bounds.max.toArray()};
         }
-        return part.finish(assets);
+        const entries = [...buckets.entries()].filter(([, b]) => b.part.count > 0);
+        check(entries.length > 0, '零件没有可导出的三角面');
+        if (entries.length === 1 && entries[0][0] === rootKey) {
+            return entries[0][1].part.finish(assets);
+        }
+        const subMeshes = entries.map(([, {surf, part}], idx) => {
+            const done = part.finish(assets);
+            return {
+                id: 'mdl_part' + (idx ? '_' + idx : ''),
+                mesh: done.mesh,
+                layer: surf.layer, opacity: surf.opacity,
+                lamp: surf.lamp, intensity: surf.intensity
+            };
+        });
+        return {
+            mesh: subMeshes[0].mesh,
+            min: bounds.min.toArray(),
+            max: bounds.max.toArray(),
+            subMeshes
+        };
+    }
+    function collectSubsetBounds(group, targets) {
+        const box = new THREE.Box3(), p = new THREE.Vector3();
+        group.mesh.updateMatrixWorld(true);
+        const inv = group.mesh.matrixWorld.clone().invert();
+        function visit(el) {
+            if (!el || el.export === false) return;
+            if (el instanceof Group) { el.children.forEach(visit); return; }
+            if (!(el instanceof Cube || el instanceof Mesh) || !el.mesh?.geometry) return;
+            const geo = el.mesh.geometry, position = geo.attributes?.position;
+            if (!position) return;
+            const matrix = inv.clone().multiply(el.mesh.matrixWorld);
+            const count = geo.index ? geo.index.count : position.count;
+            for (let i = 0; i < count; i++) {
+                const k = geo.index ? geo.index.getX(i) : i;
+                box.expandByPoint(p.fromBufferAttribute(position, k).applyMatrix4(matrix).multiplyScalar(1/16));
+            }
+        }
+        for (const t of targets) visit(t);
+        if (box.isEmpty()) return null;
+        return {min: box.min.toArray(), max: box.max.toArray()};
     }
 
+    // Exact 3x3 ZYX Euler conjugation matching WorkbenchPose.rotateFrame & vertical half flip.
+    function conjugateZyxEuler(rx, ry, rz, q, flipY) {
+        let ax = flipY ? -rx : rx, ay = ry, az = flipY ? -rz : rz;
+        if (!q || (!ax && !ay && !az)) return [clean(ax), clean(ay), clean(az)];
+        const d2r = Math.PI / 180;
+        const cx = Math.cos(ax * d2r), sx = Math.sin(ax * d2r);
+        const cy = Math.cos(ay * d2r), sy = Math.sin(ay * d2r);
+        const cz = Math.cos(az * d2r), sz = Math.sin(az * d2r);
+        // R = Rz * Ry * Rx
+        const r = [
+            [cz*cy, cz*sy*sx - sz*cx, cz*sy*cx + sz*sx],
+            [sz*cy, sz*sy*sx + cz*cx, sz*sy*cx - cz*sx],
+            [-sy,   cy*sx,            cy*cx]
+        ];
+        // Q rotates CW around Y by q*90 deg: (x,y,z) -> (-z,y,x) per step
+        const ang = -q * Math.PI / 2;
+        const cq = Math.round(Math.cos(ang)), sq = Math.round(Math.sin(ang));
+        const Q = [[cq, 0, sq], [0, 1, 0], [-sq, 0, cq]];
+        const mul3 = (A, B) => [0,1,2].map(i => [0,1,2].map(j => A[i][0]*B[0][j] + A[i][1]*B[1][j] + A[i][2]*B[2][j]));
+        const Qt = [0,1,2].map(i => [0,1,2].map(j => Q[j][i]));
+        const M = mul3(mul3(Q, r), Qt);
+        const m20 = Math.max(-1, Math.min(1, M[2][0]));
+        const ryOut = Math.asin(-m20);
+        let rxOut, rzOut;
+        if (Math.abs(m20) < 1 - 1e-10) {
+            rxOut = Math.atan2(M[2][1], M[2][2]);
+            rzOut = Math.atan2(M[1][0], M[0][0]);
+        } else {
+            rzOut = 0;
+            rxOut = Math.atan2(-M[1][2], M[1][1]);
+        }
+        return [rxOut, ryOut, rzOut].map(a => clean(+(a * 180 / Math.PI).toFixed(5)));
+    }
     // Workbench node space starts at the bottom center. Collision boxes instead
     // use the lower corner. Mirror/rotate settings in the same way as setPlacedBy.
     function oriented(s, q) {
@@ -256,20 +505,21 @@
         }
         const folding = s.motion === 'folding';
         const move = axis(s.direction, folding), out = axis(s.outward);
-        const frames = [];
+        let frames = [];
         if (s.role === 'door') {
-            frames.push([0, ...ZERO, ...ZERO]);
-            const plug = s.motion === 'plug' ? mul(out, 1/16) : ZERO;
-            if (s.motion === 'plug') frames.push([0.25, ...plug, ...ZERO]);
-            const delta = folding ? ZERO : add(plug, mul(move, s.travel));
-            frames.push([1, ...delta, ...(folding ? mul(move, s.angle) : ZERO)]);
+            const raw = activeKeyframes(s);
+            frames = raw.map(f => {
+                const pos = rotate([f[1], top ? -f[2] : f[2], f[3]], q).map(clean);
+                const rot = conjugateZyxEuler(f[4], f[5], f[6], q, top);
+                return [f[0], ...pos, ...rot];
+            });
         }
+        const hasRot = frames.some(f => f[4] || f[5] || f[6]);
         const axisCode = v => v.findIndex(n => n !== 0) * 2 + (v.includes(-1) ? 1 : 0);
         const joint = point(s.joint), contact = point(s.contact);
-        const [dx,,dz] = sub(contact, joint);
-        const facing = Math.hypot(dx, dz) <= 0.05 ? q : Math.abs(dz) >= Math.abs(dx) ? (dz < 0 ? 0 : 2) : (dx < 0 ? 3 : 1);
+        const facing = inferCouplerFacing(joint, contact, q);
         return {frames, move: axisCode(move), out: axisCode(out), joint, contact, facing,
-            pivot: s.role === 'door' && folding ? point(s.pivot) : ZERO};
+            pivot: s.role === 'door' && (folding || hasRot) ? point(s.pivot) : ZERO};
     }
     function validateBox(box) {
         check(box.length === 6 && box.every(n => Number.isFinite(n) && n >= -12 && n <= 13)
@@ -287,6 +537,10 @@
     }
     function collisionBox(part) {
         const {s, q, min, max} = part;
+        if (Array.isArray(s.colliders)) {
+            const first = s.colliders.find(c => c.enabled !== false);
+            return first ? transformBox([...first.low, ...first.high], ([x,y,z]) => rotate([x, s.half === 'top' ? 1-y : y, z], q)) : null;
+        }
         if (s.collision === 'none') return null;
         if (s.collision === 'cell') return [0,0,0,1,1,1];
         if (s.collision === 'custom') {
@@ -297,14 +551,31 @@
         const hi = add(max, [0.5,0,0.5]).map((v,i) => Math.max(v, lo[i] + 1/32));
         return validateBox(transformBox([...lo,...hi], p => rotate(p, q)));
     }
+    function collisionBoxes(part) {
+        const {s, q} = part;
+        if (Array.isArray(s.colliders)) {
+            const out = [];
+            for (const c of s.colliders) {
+                if (c.enabled === false) continue;
+                const box = validateBox(transformBox([...c.low, ...c.high], ([x,y,z]) => rotate([x, s.half === 'top' ? 1-y : y, z], q)));
+                out.push({id: c.id, name: c.name, box});
+            }
+            return out;
+        }
+        const single = collisionBox(part);
+        return single ? [{id: 'box_part', name: '碰撞盒', box: single}] : [];
+    }
     // WorkbenchModels.Keyframe.sample, shared by the live preview and the CRH collider planner.
     function sampleDoor(frames, t) {
-        if (!frames.length || t<=0) return [0,...ZERO,...ZERO];
-        if (t>=1) return frames[frames.length-1];
+        if (!frames.length || t <= frames[0][0]) return frames[0] || [0,...ZERO,...ZERO];
+        const last = frames[frames.length - 1];
+        if (t >= last[0]) return last;
         const i = frames.findIndex(f => f[0] >= t);
         const a = frames[i-1], b = frames[i];
-        const u = (t - a[0]) / (b[0] - a[0]);
-        return a.map((v,k) => v + (b[k]-v) * u*u*(3-2*u));
+        const span = b[0] - a[0];
+        const u = span <= 1e-6 ? 1 : (t - a[0]) / span;
+        const sm = u * u * (3 - 2 * u);
+        return a.map((v,k) => k === 0 ? t : v + (b[k]-v) * sm);
     }
     function animatedBox(box, pose, t) {
         const {frames, pivot} = pose;
@@ -321,26 +592,43 @@
         });
     }
     // WorkbenchColliderPlanner clips closed boxes, and reserves additional empty
-    // proxies for cells reached by a moving door at quarter-progress samples.
-    function proxies(box, pose) {
+    // proxies for cells reached by a moving door at quarter-progress & keyframe samples.
+    function proxies(boxesOrBox, pose) {
         const result = new Map();
-        if (!box) return [];
+        if (!boxesOrBox) return [];
+        const rawList = Array.isArray(boxesOrBox) && typeof boxesOrBox[0] === 'number'
+            ? [boxesOrBox]
+            : Array.isArray(boxesOrBox)
+                ? boxesOrBox.map(b => Array.isArray(b) ? b : b.box).filter(Boolean)
+                : [];
+        if (!rawList.length) return [];
         function slice(b, closed) {
             for (let x = Math.floor(b[0]); x < b[3]; x++)
             for (let y = Math.floor(b[1]); y < b[4]; y++)
             for (let z = Math.floor(b[2]); z < b[5]; z++) {
                 if (!x && !y && !z) continue;
                 const delta = [x,y,z], key = delta.join(',');
-                if (result.has(key)) continue;
                 const clipped = b.map((v,i) => Math.max(0, Math.min(1, v-delta[i%3])));
                 if (delta.some((v,i) => clipped[i+3]-clipped[i] <= 1e-4)) continue;
                 check(delta.every(v => Math.abs(v) <= 12), '碰撞或门动画超出随心导的 ±12 格范围');
-                result.set(key, {delta, box: closed ? clipped : null});
-                check(result.size <= 4096, '单件碰撞代理超过 4096 格');
+                let entry = result.get(key);
+                if (!entry) {
+                    entry = {delta, boxes: []};
+                    result.set(key, entry);
+                    check(result.size <= 4096, '单件碰撞代理超过 4096 格');
+                }
+                if (closed) {
+                    check(entry.boxes.length < 256, '单格碰撞代理盒数量超过 256 上限');
+                    entry.boxes.push(clipped);
+                }
             }
         }
-        slice(box, true);
-        if (pose.frames.length) for (const t of [0.25,0.5,0.75,1]) slice(animatedBox(box, pose, t), false);
+        for (const b of rawList) slice(b, true);
+        if (pose.frames.length) {
+            const times = new Set([0.25, 0.5, 0.75, 1]);
+            for (const f of pose.frames) if (f[0] > 0) times.add(f[0]);
+            for (const b of rawList) for (const t of times) slice(animatedBox(b, pose, t), false);
+        }
         return [...result.values()];
     }
     function plan(parts, assets) {
@@ -356,14 +644,17 @@
             try {
                 const s = settings(part.s);
                 range(part.q, 0, 3, '朝向');
-                check(Number.isInteger(part.q) && assets.entries.get(part.mesh)?.kind === 'WORKBENCH_MESH', '零件朝向或网格无效');
+                const subMeshes = Array.isArray(part.subMeshes) && part.subMeshes.length ? part.subMeshes : null;
+                check(Number.isInteger(part.q) && (subMeshes
+                    ? subMeshes.every(m => assets.entries.get(m.mesh)?.kind === 'WORKBENCH_MESH')
+                    : assets.entries.get(part.mesh)?.kind === 'WORKBENCH_MESH'), '零件朝向或网格无效');
                 const pose = oriented(s, part.q);
-                const box = collisionBox({...part, s});
-                const external = proxies(box, pose);
+                const boxes = collisionBoxes({...part, s});
+                const external = proxies(boxes, pose);
                 const open = s.role === 'door' && !!s.open;
-                insert({...part, s, pose, box, open, external});
-                for (const {delta, box} of external) {
-                    insert({name: part.name + '（碰撞代理）', xyz: add(part.xyz, delta), delta, box, open, door: s.role === 'door'});
+                insert({...part, s, pose, boxes, box: boxes[0]?.box || null, subMeshes, open, external});
+                for (const {delta, boxes: clippedBoxes} of external) {
+                    insert({name: part.name + '（碰撞代理）', xyz: add(part.xyz, delta), delta, boxes: clippedBoxes, box: clippedBoxes[0] || null, open, door: s.role === 'door'});
                 }
             } catch (err) { throw new Error(part.name + ' · ' + err.message); }
         }
@@ -371,21 +662,24 @@
     }
 
     // CellPayloadBinaryCodec.writeWorkbenchNode, wire v5. Keep the role on a
-    // visible root group and the imported mesh on its child, like the game editor.
-    function writeNode(w, part, root) {
-        const {name, mesh, pose, q, box} = part;
-        const s = root ? part.s : defaults;
-        w.utf(root ? 'grp_part' : 'mdl_part', 192);
+    // visible root group and the imported mesh(es) on its child(ren), like the game editor.
+    function writeNode(w, part, root, sub = null) {
+        const {name, mesh, pose, q, boxes, subMeshes} = part;
+        const s = root
+            ? (subMeshes ? {...part.s, layer:'auto', opacity:0.6, lamp:'off', intensity:1.6} : part.s)
+            : (sub ? {...defaults, layer: sub.layer, opacity: sub.opacity, lamp: sub.lamp, intensity: sub.intensity} : defaults);
+        w.utf(root ? 'grp_part' : (sub?.id || 'mdl_part'), 192);
         w.utf(name, 1024);
         w.u8(root); w.u8(true); w.u8(false);
         w.f32(...mul(pose.pivot, root ? 1 : -1), 0, root ? 0 : -90*q, 0, 1,1,1, 0,0,0);
-        w.utf(root ? '' : mesh, 128); w.utf('', 128); w.utf(root ? '' : 'bbmodel', 64);
+        w.utf(root ? '' : (sub?.mesh || mesh), 128); w.utf('', 128); w.utf(root ? '' : 'bbmodel', 64);
         w.u8(ordinal(ROLES, s.role)); w.i32(s.ticks);
         w.i32(root ? pose.frames.length : 0);
         if (root) for (const frame of pose.frames) w.f32(...frame);
-        w.i32(root && box ? 1 : 0);
-        if (root && box) {
-            w.utf('box_part', 192); w.utf('碰撞盒', 512); w.f32(...box); w.u8(true);
+        const nodeBoxes = root ? (boxes || (part.box ? [{id:'box_part',name:'碰撞盒',box:part.box}] : [])) : [];
+        w.i32(nodeBoxes.length);
+        for (const b of nodeBoxes) {
+            w.utf(b.id || 'box_part', 192); w.utf(b.name || '碰撞盒', 512); w.f32(...b.box); w.u8(true);
         }
         w.i32(0); // legacy door interaction boxes
         w.u8(s.role === 'door');
@@ -397,8 +691,13 @@
             w.utf(s.profile, 192); w.u8([2,5,3,4][pose.facing]); // Face ordinal
             w.f32(...pose.joint, ...pose.contact, s.reach);
         }
-        w.i32(root ? 1 : 0);
-        if (root) writeNode(w, part, false);
+        if (root) {
+            const children = subMeshes && subMeshes.length ? subMeshes : [null];
+            w.i32(children.length);
+            for (const child of children) writeNode(w, part, false, child);
+        } else {
+            w.i32(0);
+        }
     }
     function encodeState(cell) {
         const w = new Writer();
@@ -411,10 +710,11 @@
         w.u8(true);
         if (proxy) {
             w.u8(0x0b); w.u8(true); w.cell(mul(cell.delta, -1));
+            const list = Array.isArray(cell.boxes) ? cell.boxes : (cell.box ? [cell.box] : []);
             for (const door of [false,true]) {
-                const has = cell.box && cell.door === door;
-                w.i32(has ? 1 : 0);
-                if (has) cell.box.forEach(n => w.f64(n));
+                const items = cell.door === door ? list : [];
+                w.i32(items.length);
+                for (const b of items) b.forEach(n => w.f64(n));
             }
         } else {
             w.u8(0x0a); w.i32(5); w.u8(cell.open); w.i32(1);
@@ -628,6 +928,9 @@
         // Authored points stay fixed relative to the geometry, including when
         // the instance is rotated or installed upside down.
         for (const k of ['pivot','joint','contact','low','high']) out[k] = sub(s[k],delta);
+        if (Array.isArray(s.colliders)) {
+            out.colliders = s.colliders.map(c => ({...c, low:sub(c.low,delta), high:sub(c.high,delta)}));
+        }
         return settings(out);
     }
     function anchorChanges(source, xyz) {
@@ -780,8 +1083,8 @@
     // entry. This also handles added/deleted children, UV-only edits and undo.
     function contents(group) {
         function snapshot(el) {
-            if (el instanceof Group) return [el.name,el.origin,el.rotation,el.export,el.children.map(snapshot)];
-            return el.getSaveCopy();
+            if (el instanceof Group) return [el.name,el.origin,el.rotation,el.export,el.hexie_surface||'',el.children.map(snapshot)];
+            return [el.hexie_surface||'',el.getSaveCopy()];
         }
         return JSON.stringify(group.children.map(snapshot));
     }
@@ -792,6 +1095,7 @@
             const node = el instanceof Group ? el.getChildlessCopy(false) : new el.constructor(el);
             shift(node,offset);
             node.locked = lock;
+            if (el.hexie_surface) node.hexie_surface = el.hexie_surface;
             node.addTo(parent).init();
             if (el instanceof Group) {
                 node.createUniqueName?.();
@@ -902,8 +1206,8 @@
         } finally { ownEdit = false; }
     }
     function guarded(fn) {
-        return (...args) => {
-            try { return fn(...args); }
+        return function(...args) {
+            try { return fn.apply(this, args); }
             catch (err) {
                 console.error('[HeXie]', err);
                 Blockbench.showQuickMessage(err.message || String(err), 6500);
@@ -952,19 +1256,412 @@
     }
     // The panel lives in the left sidebar with a top tab bar switching between
     // Blockbench's native UV/Texture panels and HeXie's split outliners.
-    // Outliner.root, Project.outliner, Project.textures and Three.js stay intact.
+    // Right native Outliner, Project.outliner, Project.textures and Three.js stay intact.
     const views = new WeakMap();
     let partPanel, partStyle, leftNav, leftBarEl, leftTab = 'hexie';
     let displayedProject, isolatedTextures = false, editing, changingView = false;
     const inWorkspace = () => !!Project && Format.id === 'free' && (Modes.edit || Modes.paint);
     function view() {
-        if (!views.has(Project)) views.set(Project,{id:undefined,mode:'edit',allTextures:false,dim:false});
+        if (!views.has(Project)) {
+            views.set(Project,{
+                id:undefined, mode:'edit', allTextures:false,
+                unselectedOpacity:1, showGrid:false, showColliders:true, previewSurface:false,
+                onlyActiveRootReused:false, dockCollapsed:false, dockWidth:256,
+                subKind:'', subId:'', kfIndex:-1, doorProgress:0, doorPlaying:false,
+                clipboard:null
+            });
+        }
         return views.get(Project);
     }
     function activePart() {
         if (!inWorkspace()) return null;
         const id = view().id;
         return id && Outliner.root.find(g => g.uuid === id && isPart(g)) || null;
+    }
+    function clearSubSelection() {
+        const st = view();
+        st.subKind = '';
+        st.subId = '';
+        st.kfIndex = -1;
+    }
+    function syncRootSettings(root, label, mutate) {
+        check(root && isPart(root) && !isReused(root), '复用零件不可修改共享属性，请编辑对应根零件');
+        const members = [root, ...reusedOf(root)];
+        const current = read(root);
+        const updated = settings(mutate(JSON.parse(JSON.stringify(current)), root));
+        const rename = updated.label && updated.label !== labelOf(root);
+        editProperties(label, members, () => {
+            members.forEach((g, i) => {
+                const {half, open} = read(g);
+                write(g, {...updated, half, open, definition:definition(root), label:updated.label || labelOf(root), reused:g !== root});
+                if (rename) instanceName(g, i);
+            });
+        });
+        return updated;
+    }
+    function materializeColliders(group, s) {
+        if (Array.isArray(s.colliders)) return s.colliders.map(c => ({...c, low:[...c.low], high:[...c.high]}));
+        if (s.collision === 'none') return [];
+        if (s.collision === 'cell') return [{id:shortId('cb_'), name:'基准格碰撞箱', low:[0,0,0], high:[1,1,1], enabled:true}];
+        if (s.collision === 'custom') return [{id:shortId('cb_'), name:'碰撞箱_1', low:[...s.low], high:[...s.high], enabled:true}];
+        const b = visualBounds(group);
+        if (!b) return [{id:shortId('cb_'), name:'碰撞箱_1', low:[0,0,0], high:[1,1,1], enabled:true}];
+        const raw = collisionBox({s:{...s, colliders:null, collision:'bounds'}, q:0, min:b.min, max:b.max});
+        const local = s.half === 'top' ? transformBox(raw, ([x,y,z]) => [x,1-y,z]) : raw;
+        return [{id:shortId('cb_'), name:'外框碰撞箱', low:local.slice(0,3), high:local.slice(3), enabled:true}];
+    }
+    function displayColliders(group, s) {
+        if (Array.isArray(s.colliders)) return s.colliders;
+        if (s.collision === 'none') return [];
+        if (s.collision === 'cell') return [{id:'legacy_cell', name:'基准格碰撞箱', low:[0,0,0], high:[1,1,1], enabled:true, legacy:true}];
+        if (s.collision === 'custom') return [{id:'legacy_custom', name:'碰撞箱_1', low:[...s.low], high:[...s.high], enabled:true, legacy:true}];
+        return [{id:'legacy_bounds', name:'自动贴合外框', low:[0,0,0], high:[1,1,1], enabled:true, legacy:true}];
+    }
+    function localBoundsInPartFrame(group, targets = null) {
+        const b = targets?.length ? collectSubsetBounds(group, targets) : visualBounds(group);
+        if (!b) return null;
+        const s = read(group);
+        const raw = collisionBox({s:{...s, colliders:null, collision:'bounds'}, q:0, min:b.min, max:b.max});
+        return s.half === 'top' ? transformBox(raw, ([x,y,z]) => [x,1-y,z]) : raw;
+    }
+    function addColliderToRoot(root, autoFit = false, targets = null) {
+        check(root && isPart(root) && !isReused(root), '请先在下栏选择一个注册根零件');
+        const cur = read(root);
+        const list = materializeColliders(root, cur);
+        check(list.length < MAX_COLLIDERS, '单件碰撞箱已达 ' + MAX_COLLIDERS + ' 个上限');
+        let low = [0, 0, 0], high = [1, 1, 1];
+        let name = '碰撞箱_' + (list.length + 1);
+        if (autoFit) {
+            const fit = localBoundsInPartFrame(root, targets);
+            if (fit) {
+                low = fit.slice(0, 3);
+                high = fit.slice(3);
+                name = (targets?.length === 1 && targets[0].name ? targets[0].name : labelOf(root)) + '_碰撞箱';
+            }
+        }
+        const created = normalizeCollider({id:shortId('cb_'), name, low, high, enabled:true}, list.length);
+        list.push(created);
+        syncRootSettings(root, autoFit ? '自动贴合生成碰撞箱' : '添加碰撞箱', s => ({...s, collision:'custom', colliders:list}));
+        selectSubItem(root, 'collider', created.id);
+        const vm = partPanel?.inside_vue;
+        if (vm) vm.$set ? vm.$set(vm.expanded, root.uuid, true) : (vm.expanded[root.uuid] = true);
+        Blockbench.showQuickMessage(autoFit ? '已按包围盒自动生成碰撞箱' : '已添加碰撞箱（可用 3D 箭头与面心调整）');
+    }
+    function fitColliderFromSelection(root, boxId = null) {
+        check(root && isPart(root) && !isReused(root), '请先选择一个注册根零件');
+        const inside = pruneTopNodes([...Group.multi_selected, ...Outliner.selected])
+            .filter(n => n !== root && topLevel(n) === root);
+        if (!boxId) return addColliderToRoot(root, true, inside.length ? inside : null);
+        const fit = localBoundsInPartFrame(root, inside.length ? inside : null);
+        check(fit, '模型没有可贴合的可见面');
+        updateCollider(root, boxId, c => ({...c, low:fit.slice(0,3), high:fit.slice(3)}), '重新贴合碰撞箱');
+        Blockbench.showQuickMessage('已重新贴合碰撞箱');
+    }
+    function updateCollider(root, boxId, fn, label = '修改碰撞箱') {
+        const wasSelected = view().subKind === 'collider' && view().subId === boxId;
+        let resultingId = boxId;
+        syncRootSettings(root, label, s => {
+            const list = materializeColliders(root, s);
+            const idx = boxId.startsWith('legacy_') ? 0 : list.findIndex(c => c.id === boxId);
+            check(idx >= 0, '未找到对应碰撞箱');
+            const next = fn({...list[idx], low:[...list[idx].low], high:[...list[idx].high]});
+            if (next === null) {
+                list.splice(idx, 1);
+                resultingId = '';
+            } else {
+                list[idx] = normalizeCollider(next, idx);
+                resultingId = list[idx].id;
+            }
+            return {...s, collision:list.length ? 'custom' : 'none', colliders:list};
+        });
+        if (wasSelected) {
+            if (resultingId) { view().subKind = 'collider'; view().subId = resultingId; }
+            else clearSubSelection();
+            refreshParts();
+        }
+        return resultingId;
+    }
+    function toggleColliderEnabled(root, boxId) {
+        updateCollider(root, boxId, c => ({...c, enabled: !c.enabled}), '切换碰撞箱启用');
+    }
+    function duplicateCollider(root, boxId) {
+        let copyId = '';
+        syncRootSettings(root, '复制碰撞箱', s => {
+            const list = materializeColliders(root, s);
+            check(list.length < MAX_COLLIDERS, '单件碰撞箱已达 ' + MAX_COLLIDERS + ' 个上限');
+            const idx = boxId.startsWith('legacy_') ? 0 : list.findIndex(c => c.id === boxId);
+            check(idx >= 0, '未找到对应碰撞箱');
+            const src = list[idx];
+            copyId = shortId('cb_');
+            list.splice(idx + 1, 0, normalizeCollider({...src, id:copyId, name:src.name + ' 副本'}, idx + 1));
+            return {...s, collision:'custom', colliders:list};
+        });
+        if (copyId) selectSubItem(root, 'collider', copyId);
+    }
+    function deleteCollider(root, boxId) {
+        updateCollider(root, boxId, () => null, '删除碰撞箱');
+        if (view().subKind === 'collider' && view().subId === boxId) clearSubSelection();
+        refreshParts();
+    }
+    function moveColliderToRoot(fromRootId, boxId, toRootId) {
+        if (fromRootId === toRootId) return;
+        const src = parts().find(g => g.uuid === fromRootId && !isReused(g));
+        const dst = parts().find(g => g.uuid === toRootId && !isReused(g));
+        check(src && dst, '只能将碰撞箱移动到下栏的注册根零件');
+        const srcList = materializeColliders(src, read(src));
+        const idx = boxId.startsWith('legacy_') ? 0 : srcList.findIndex(c => c.id === boxId);
+        check(idx >= 0, '未找到要移动的碰撞箱');
+        const dstList = materializeColliders(dst, read(dst));
+        check(dstList.length < MAX_COLLIDERS, '目标根零件碰撞箱数量已达上限');
+        const moved = {...srcList[idx]};
+        srcList.splice(idx, 1);
+        dstList.push(moved);
+        const members = [...family(src), ...family(dst)];
+        editProperties('移动碰撞箱到「' + labelOf(dst) + '」', members, () => {
+            const srcS = settings({...read(src), collision:srcList.length ? 'custom' : 'none', colliders:srcList});
+            const dstS = settings({...read(dst), collision:'custom', colliders:dstList});
+            family(src).forEach(g => {
+                const {half, open} = read(g);
+                write(g, {...srcS, half, open, definition:definition(src), label:labelOf(src), reused:g !== src});
+            });
+            family(dst).forEach(g => {
+                const {half, open} = read(g);
+                write(g, {...dstS, half, open, definition:definition(dst), label:labelOf(dst), reused:g !== dst});
+            });
+        });
+        const vm = partPanel?.inside_vue;
+        if (vm) vm.$set ? vm.$set(vm.expanded, dst.uuid, true) : (vm.expanded[dst.uuid] = true);
+        selectSubItem(dst, 'collider', moved.id);
+        Blockbench.showQuickMessage('已将碰撞箱移动到「' + labelOf(dst) + '」');
+    }
+    function setChildSurface(root, node, patch, clear = false) {
+        check(root && isPart(root) && !isReused(root), '复用零件不可修改子部件外观');
+        check(node && node !== root && topLevel(node) === root, '未找到对应的子部件');
+        const siblings = reusedOf(root);
+        const nextJson = clear ? '' : JSON.stringify(patch);
+        if ((node.hexie_surface || '') === nextJson) return;
+        const label = clear ? '恢复子部件继承外观' : '修改子部件外观';
+        const existing = [root, ...siblings, node];
+        change(label, existing, remember => {
+            node.hexie_surface = nextJson;
+            for (const target of siblings) {
+                const previous = [...target.children];
+                cloneChildren(root, target);
+                for (const old of previous) old.remove(false);
+                for (const c of target.children) walk(c, remember);
+            }
+            return root;
+        });
+        view().subKind = 'child';
+        view().subId = node.uuid;
+        refreshParts();
+    }
+    function setPartRole(root, nextRole) {
+        const cur = read(root);
+        if (cur.role === nextRole) return;
+        syncRootSettings(root, '切换零件类型', s => {
+            s.role = nextRole;
+            if (nextRole === 'door') {
+                s.keyframes = activeKeyframes(s);
+            } else if (nextRole === 'coupler') {
+                const isDef = JSON.stringify(s.joint) === JSON.stringify(defaults.joint)
+                    && JSON.stringify(s.contact) === JSON.stringify(defaults.contact);
+                if (isDef) {
+                    const b = visualBounds(root);
+                    if (b) {
+                        const lo = s.half === 'top' ? [b.min[0], 1 - b.max[1], b.min[2]] : b.min;
+                        const hi = s.half === 'top' ? [b.max[0], 1 - b.min[1], b.max[2]] : b.max;
+                        const cx = (lo[0] + hi[0]) / 2, cy = (lo[1] + hi[1]) / 2, cz = (lo[2] + hi[2]) / 2;
+                        let j, c;
+                        if (Math.abs(cz) >= Math.abs(cx)) {
+                            if (cz <= 0) { j = [cx, cy, hi[2]]; c = [cx, cy, hi[2] - lo[2] < 0.1 ? hi[2] - 0.5 : lo[2]]; }
+                            else { j = [cx, cy, lo[2]]; c = [cx, cy, hi[2] - lo[2] < 0.1 ? lo[2] + 0.5 : hi[2]]; }
+                        } else {
+                            if (cx >= 0) { j = [lo[0], cy, cz]; c = [hi[0] - lo[0] < 0.1 ? lo[0] + 0.5 : hi[0], cy, cz]; }
+                            else { j = [hi[0], cy, cz]; c = [hi[0] - lo[0] < 0.1 ? hi[0] - 0.5 : lo[0], cy, cz]; }
+                        }
+                        s.joint = j.map(n => clean(+n.toFixed(4)));
+                        s.contact = c.map(n => clean(+n.toFixed(4)));
+                    }
+                }
+            }
+            return s;
+        });
+        if (nextRole !== 'door' && (view().subKind === 'hinge' || view().subKind === 'keyframe')) clearSubSelection();
+        if (nextRole !== 'coupler' && (view().subKind === 'coupler_pivot' || view().subKind === 'coupler_contact')) clearSubSelection();
+        const vm = partPanel?.inside_vue;
+        if (vm && nextRole !== 'static') vm.$set ? vm.$set(vm.expanded, root.uuid, true) : (vm.expanded[root.uuid] = true);
+        if (nextRole === 'coupler') Blockbench.showQuickMessage('已切换为车钩（已自动定位车钩轴与接触面）');
+        refreshParts();
+    }
+    function setDoorPresetProp(root, patch) {
+        syncRootSettings(root, '修改车门预设', s => {
+            const oldFrames = activeKeyframes(s);
+            const travel = extractTravel(s, oldFrames);
+            const angle = extractAngle(s, oldFrames);
+            const start = oldFrames[0];
+            const prevMotion = s.motion;
+            Object.assign(s, patch);
+            if (patch.motion && patch.motion !== prevMotion) {
+                if (patch.motion === 'folding' && s.direction[1] !== 'y') s.direction = '+y';
+                else if (prevMotion === 'folding' && s.direction[1] === 'y') { s.direction = '+x'; s.outward = '-z'; }
+            }
+            if (s.motion === 'plug' && s.outward[1] === s.direction[1]) {
+                if (patch.outward) s.direction = s.outward[1] === 'x' ? '+z' : '+x';
+                else s.outward = s.direction[1] === 'z' ? '+x' : '-z';
+            }
+            s.travel = travel;
+            s.angle = angle;
+            s.keyframes = buildPresetFrames(s, start);
+            if (s.motion === 'folding' && prevMotion !== 'folding') {
+                const b = visualBounds(root);
+                if (b) {
+                    const lo = s.half === 'top' ? [b.min[0], 1 - b.max[1], b.min[2]] : b.min;
+                    const hi = s.half === 'top' ? [b.max[0], 1 - b.min[1], b.max[2]] : b.max;
+                    const p = s.pivot;
+                    const atOrigin = p[0]*p[0] + p[1]*p[1] + p[2]*p[2] < 1e-8;
+                    const outside = p[0] < lo[0]-0.5 || p[0] > hi[0]+0.5 || p[1] < lo[1]-0.5 || p[1] > hi[1]+0.5 || p[2] < lo[2]-0.5 || p[2] > hi[2]+0.5;
+                    if (atOrigin || outside) {
+                        const cx = (lo[0]+hi[0])/2, cz = (lo[2]+hi[2])/2;
+                        const axisIdx = ordinal(AXES, s.direction) >> 1;
+                        let hx = cx, hz = cz;
+                        if (axisIdx === 1) {
+                            if ((hi[0]-lo[0]) >= (hi[2]-lo[2])) hx = lo[0];
+                            else hz = lo[2];
+                        }
+                        s.pivot = [clean(+hx.toFixed(4)), clean(+lo[1].toFixed(4)), clean(+hz.toFixed(4))];
+                    }
+                }
+            }
+            return s;
+        });
+        const updated = read(root);
+        if (updated.motion !== 'folding' && view().subKind === 'hinge') clearSubSelection();
+        if (view().subKind === 'keyframe' && view().kfIndex >= activeKeyframes(updated).length) {
+            view().kfIndex = activeKeyframes(updated).length - 1;
+        }
+        if (updated.motion === 'folding') {
+            const vm = partPanel?.inside_vue;
+            if (vm) vm.$set ? vm.$set(vm.expanded, root.uuid, true) : (vm.expanded[root.uuid] = true);
+        }
+        refreshParts();
+    }
+    function addDoorKeyframeToRoot(root) {
+        let newIdx = -1;
+        syncRootSettings(root, '添加车门关键帧', s => {
+            const list = activeKeyframes(s).map(f => [...f]);
+            check(list.length < MAX_KEYFRAMES, '每扇车门最多 ' + MAX_KEYFRAMES + ' 个关键帧');
+            let t = view().doorProgress;
+            if (list.some(f => Math.abs(f[0] - t) < 0.02)) {
+                t = Math.min(0.95, Math.max(0.05, t + 0.25));
+                if (t >= 0.95) t = 0.5;
+            }
+            const sampled = sampleDoor(list, t);
+            sampled[0] = clean(+t.toFixed(4));
+            list.push(sampled);
+            const sorted = sortKeyframes(list);
+            newIdx = sorted.indexOf(sampled);
+            s.keyframes = sorted;
+            return s;
+        });
+        if (newIdx >= 0) selectSubItem(root, 'keyframe', '', newIdx);
+    }
+    function deleteDoorKeyframeFromRoot(root, idx) {
+        let nextLen = 2;
+        syncRootSettings(root, '删除车门关键帧', s => {
+            const list = activeKeyframes(s).map(f => [...f]);
+            check(list.length > 2, '车门至少需要保留 2 个关键帧');
+            const target = idx >= 0 && idx < list.length ? idx : list.length - 1;
+            list.splice(target, 1);
+            nextLen = list.length;
+            s.keyframes = list;
+            s.travel = extractTravel(s, list);
+            s.angle = extractAngle(s, list);
+            return s;
+        });
+        if (view().subKind === 'keyframe') {
+            view().kfIndex = Math.min(view().kfIndex, nextLen - 1);
+        }
+        refreshParts();
+    }
+    function updateDoorKeyframe(root, idx, nextFrame, label = '编辑车门关键帧') {
+        let targetIdx = idx;
+        syncRootSettings(root, label, s => {
+            const list = activeKeyframes(s).map(f => [...f]);
+            check(idx >= 0 && idx < list.length, '关键帧索引无效');
+            const cleanFrame = normalizeKeyframe(nextFrame);
+            list[idx] = cleanFrame;
+            if (idx === 0 && list.length === 3 && s.motion === 'plug') {
+                const out = axisVec(s.outward);
+                list[1] = [
+                    list[1][0],
+                    clean(cleanFrame[1] + out[0] / 16),
+                    clean(cleanFrame[2] + out[1] / 16),
+                    clean(cleanFrame[3] + out[2] / 16),
+                    cleanFrame[4], cleanFrame[5], cleanFrame[6]
+                ];
+            }
+            const sorted = sortKeyframes(list);
+            targetIdx = sorted.indexOf(cleanFrame);
+            s.keyframes = sorted;
+            s.travel = extractTravel(s, sorted);
+            s.angle = extractAngle(s, sorted);
+            return s;
+        });
+        if (view().subKind === 'keyframe') {
+            view().kfIndex = targetIdx;
+            view().doorProgress = activeKeyframes(read(root))[targetIdx][0];
+        }
+        refreshParts();
+    }
+    function selectSubItem(group, kind, subId = '', kfIndex = -1) {
+        if (!group || !Modes.edit) return;
+        const root = rootOf(group);
+        if (isReused(group)) { focusPart(group); return; }
+        const st = view();
+        if (activePart() !== root) focusPart(root);
+        st.mode = 'edit';
+        st.subKind = kind || '';
+        st.subId = subId || '';
+        st.kfIndex = kind === 'keyframe' ? kfIndex : -1;
+        if (kind === 'child') {
+            const node = findNodeById(subId);
+            if (node && typeof node.select === 'function') {
+                changingView = true;
+                try {
+                    unselectAllElements();
+                    node.select();
+                    updateSelection();
+                } finally { changingView = false; }
+            }
+        } else if (kind) {
+            // Clear native selection so Blockbench's native gizmo never fights HeXie's 3D gizmo.
+            changingView = true;
+            try {
+                unselectAllElements();
+                updateSelection();
+            } finally { changingView = false; }
+            if (kind === 'keyframe') {
+                st.doorPlaying = false;
+                const frames = activeKeyframes(read(root));
+                if (kfIndex >= 0 && kfIndex < frames.length) st.doorProgress = frames[kfIndex][0];
+            } else if (kind === 'hinge') {
+                st.doorPlaying = false;
+                st.doorProgress = 0;
+            }
+        }
+        st.dockCollapsed = false;
+        refreshParts();
+    }
+    function renameRootInline(root, nextName) {
+        const cleanName = String(nextName || '').trim();
+        if (!cleanName || cleanName === labelOf(root)) return;
+        saveDefinition(root, {...read(root), name: cleanName});
+    }
+    function renameColliderInline(root, boxId, nextName) {
+        const cleanName = String(nextName || '').trim();
+        if (!cleanName) return;
+        updateCollider(root, boxId, c => ({...c, name: cleanName}), '重命名碰撞箱');
     }
     function getLeftBar() {
         if (typeof document === 'undefined') return null;
@@ -1263,6 +1960,7 @@
             vm.reusedQuery = '';
             vm.rootQuery = '';
             vm.expanded = {};
+            vm.renaming = null;
         }
         if (state.id !== null && all.length && !all.some(g => g.uuid === state.id)) {
             const initial = selectedRoot() || (all.length === Outliner.root.length ? all.find(g => !isReused(g)) || all[0] : null);
@@ -1270,10 +1968,36 @@
         }
         const group = activePart();
         const groupReused = !!group && isReused(group);
-        if (groupReused && state.mode !== 'assembly') state.mode = 'assembly';
+        if (groupReused) {
+            state.mode = 'assembly';
+            clearSubSelection();
+        }
         const switched = projectChanged || vm.active !== (group?.uuid || '');
+        if (switched) {
+            if (!group || groupReused) clearSubSelection();
+            else if (state.subKind && state.subKind !== 'child') clearSubSelection();
+            state.doorPlaying = false;
+            state.doorProgress = 0;
+        }
         if (!group) restorePanels();
         if (!all.length) state.id = undefined;
+        // Validate active sub-selection still exists after undo/delete.
+        if (group && !groupReused && state.subKind) {
+            const gs = read(group);
+            if (state.subKind === 'child') {
+                const cn = findNodeById(state.subId);
+                if (!cn || cn === group || topLevel(cn) !== group) clearSubSelection();
+            } else if (state.subKind === 'collider') {
+                const list = displayColliders(group, gs);
+                if (!list.some(c => c.id === state.subId)) clearSubSelection();
+            } else if (state.subKind === 'hinge') {
+                if (gs.role !== 'door' || gs.motion !== 'folding') clearSubSelection();
+            } else if (state.subKind === 'coupler_pivot' || state.subKind === 'coupler_contact') {
+                if (gs.role !== 'coupler') clearSubSelection();
+            } else if (state.subKind === 'keyframe') {
+                if (gs.role !== 'door' || state.kfIndex < 0 || state.kfIndex >= activeKeyframes(gs).length) clearSubSelection();
+            }
+        }
         vm.readOnly = !Modes.edit;
         vm.active = group?.uuid || '';
         vm.activeReused = groupReused;
@@ -1281,15 +2005,41 @@
         vm.activeName = group ? (groupReused ? group.name : labelOf(group)) : '';
         vm.activeRootName = group ? labelOf(rootOf(group)) : '';
         vm.allTextures = state.allTextures;
+        vm.onlyActiveRootReused = state.onlyActiveRootReused;
+        vm.subKind = state.subKind;
+        vm.subId = state.subId;
         const legacyCounts = new Map();
         for (const g of all) {
             const info = rowIdentity(g);
             if (info.legacy) legacyCounts.set(info.key,(legacyCounts.get(info.key) || 0)+1);
         }
+        function buildChildTree(node, rootGroup, rootSettings, depth) {
+            const out = [];
+            for (const c of node.children) {
+                const ov = readSurface(c);
+                const layerBadge = ov?.layer && ov.layer !== 'auto' ? LAYER_LABELS[ov.layer] : '';
+                const lampBadge = ov?.lamp && ov.lamp !== 'off' ? '灯' : '';
+                out.push({
+                    id: c.uuid,
+                    name: c.name || (c instanceof Group ? '组' : '模型'),
+                    icon: c instanceof Group ? 'folder' : c instanceof Mesh ? 'change_history' : 'check_box_outline_blank',
+                    depth,
+                    direct: depth === 0,
+                    count: c instanceof Group ? countElements(c) : 0,
+                    layerBadge,
+                    layerKind: ov?.layer || '',
+                    lampBadge
+                });
+                if (c instanceof Group && c.children.length && depth < 4) {
+                    out.push(...buildChildTree(c, rootGroup, rootSettings, depth + 1));
+                }
+            }
+            return out;
+        }
         const reusedRows = [], rootRows = [];
         for (const g of all) {
-            let role;
-            try { role = metaOf(g).role; } catch { role = 'invalid'; }
+            let role = 'invalid', s = null;
+            try { s = read(g); role = s.role; } catch { role = 'invalid'; }
             const icon = {static:'view_in_ar',door:'meeting_room',coupler:'link'}[role] || 'warning';
             const position = g.origin.map(n => +(n/16).toFixed(3)).join(', ');
             if (isReused(g)) {
@@ -1301,18 +2051,30 @@
             } else {
                 const info = rowIdentity(g);
                 const legacyCount = info.legacy ? (legacyCounts.get(info.key) || 1) : 1;
-                const children = g.children.map(c => ({
-                    id:c.uuid,
-                    name:c.name || (c instanceof Group ? '组' : '模型'),
-                    icon:c instanceof Group ? 'folder' : c instanceof Mesh ? 'change_history' : 'check_box_outline_blank',
-                    count:c instanceof Group ? countElements(c) : 0
-                }));
+                const children = s ? buildChildTree(g, g, s, 0) : [];
+                const colliders = s ? displayColliders(g, s).map(c => ({
+                    id: c.id, name: c.name, enabled: c.enabled !== false,
+                    door: role === 'door', legacy: !!c.legacy
+                })) : [];
+                const handles = [];
+                if (s && role === 'door' && s.motion === 'folding') {
+                    handles.push({kind:'hinge', label:'门轴', icon:'sync', color:'door'});
+                }
+                if (s && role === 'coupler') {
+                    handles.push({kind:'coupler_pivot', label:'车钩轴', icon:'radio_button_checked', color:'pivot'});
+                    handles.push({kind:'coupler_contact', label:'接触面', icon:'center_focus_strong', color:'contact'});
+                }
                 rootRows.push({
-                    id:g.uuid, key:g.uuid, name:labelOf(g), icon,
+                    id:g.uuid, key:g.uuid, name:labelOf(g), icon, role,
                     disabled:g.export === false, position,
                     reusedCount:reusedOf(g).length,
                     childCount:countElements(g),
+                    layerBadge: s && s.layer !== 'auto' ? LAYER_LABELS[s.layer] : '',
+                    layerKind: s?.layer || '',
+                    lampBadge: s && s.lamp !== 'off' ? '灯' : '',
+                    handles,
                     children,
+                    colliders,
                     legacy:info.legacy && legacyCount > 1, legacyCount
                 });
             }
@@ -1321,13 +2083,11 @@
         vm.rootRows = rootRows;
         vm.count = all.length;
         vm.affected = group ? family(group).length : 1;
-        vm.dim = state.dim;
         vm.mode = state.mode;
         if (leftNav) {
             leftNav.reusedCount = reusedRows.length;
             leftNav.rootCount = rootRows.length;
         }
-        if (projectChanged || switched || vm.readOnly) closeInspector();
         const title = partPanel.handle?.querySelector('span');
         if (title) title.textContent = '随心导 · 零件';
         // Never isolate the right native Outliner; only filter Textures when editing a root part.
@@ -1349,7 +2109,9 @@
             if (reused) unselectAllElements();
             cancelDraft();
             const state = view();
+            const changed = state.id !== (group?.uuid || null);
             state.id = group?.uuid || null;
+            if (changed || !group || reused) clearSubSelection();
             if (!group) state.mode = 'edit';
             else if (reused) state.mode = 'assembly';
             else if (!fromViewport || state.mode === 'anchor') state.mode = 'edit';
@@ -1369,19 +2131,42 @@
     }
     function followSelection() {
         if (ownEdit || changingView || !inWorkspace() || (editing && Undo.current_save)) return;
-        const roots = new Set([...Group.multi_selected,...Outliner.selected].map(topLevel));
-        if (!roots.size) return;
+        const selectedNodes = [...Group.multi_selected, ...Outliner.selected];
+        if (!selectedNodes.length) {
+            if (view().subKind === 'child') {
+                clearSubSelection();
+                refreshParts();
+            }
+            return;
+        }
+        const roots = new Set(selectedNodes.map(topLevel));
         // Selecting loose/non-part elements in the right Outliner should not disturb the left HeXie view.
         if (roots.size !== 1) return;
         const group = selectedRoot();
         if (!group) return;
-        if (visual && group !== visual.g) closeInspector();
         if (isReused(group)) {
             focusPart(group,false);
             return;
         }
-        if (view().mode !== 'edit') setMode('edit');
-        if (group !== activePart()) focusPart(group,true);
+        if (view().mode !== 'edit') {
+            cancelDraft();
+            view().mode = 'edit';
+        }
+        if (group !== activePart()) {
+            focusPart(group,true);
+        }
+        const primary = Outliner.selected[0] || Group.first_selected;
+        if (primary && primary !== group && topLevel(primary) === group) {
+            if (view().subKind !== 'child' || view().subId !== primary.uuid) {
+                view().subKind = 'child';
+                view().subId = primary.uuid;
+                view().kfIndex = -1;
+                refreshParts();
+            }
+        } else if (view().subKind === 'child') {
+            clearSubSelection();
+            refreshParts();
+        }
     }
     function beginTreeEdit({aspects}) {
         editing = null;
@@ -1407,9 +2192,6 @@
         editing = null;
         cancelDraft();
         refreshParts();
-        if (inWorkspace() && partPanel.inside_vue.inspector && activePart()) {
-            openInspector(activePart(),partPanel.inside_vue.inspector);
-        }
     }
     const viewEvents = {
         init_edit:guarded(beginTreeEdit), finish_edit:guarded(finishTreeEdit), finished_edit:resetView,
@@ -1425,107 +2207,44 @@
         }
     };
     function closeInspector() {
-        if (!partPanel) return;
-        const wasOpen = partPanel.inside_vue.inspector;
-        partPanel.inside_vue.inspector = '';
-        partPanel.inside_vue.problem = '';
+        if (inWorkspace()) {
+            clearSubSelection();
+            view().dockCollapsed = true;
+        }
         if (ghost && !draft) cancelDraft();
-        endVisual();
-        if (wasOpen) partPanel.inside_vue.$nextTick(()=>{
-            partPanel?.inside_vue.$el.querySelector('.hx-row.hx-current')?.scrollIntoView({block:'nearest'});
-        });
+        refreshViewport();
     }
     function openInspector(group, tab = 'part') {
         if (!group || !Modes.edit) return;
-        const reused = isReused(group);
-        if (reused) tab = 'instance';
         setLeftTab('hexie');
         if (activePart() !== group) focusPart(group);
-        const vm = partPanel.inside_vue;
-        const s = read(group);
-        const currentTool = visual?.g===group ? visual.tool : null;
-        if (tab==='part' && strip && !currentTool) {
-            if (view().mode!=='edit') setMode('edit');
-            unselectAllElements();
-            updateSelection();
-        }
-        if (tab!=='part') endVisual();
-        if (draft || ghost) { cancelDraft(); refreshViewport(); }
-        vm.problem = '';
-        vm.inspector = tab;
-        vm.inspected = group.uuid;
-        vm.form = tab === 'part' ? {...JSON.parse(JSON.stringify(s)),name:labelOf(group)} :
-            {xyz:cellOf(group),facing:FACINGS[yawOf(group)],half:s.half,open:s.open};
-        vm.fields = tab === 'part' ? {
-            name:{type:'text',label:'零件名'},...definitionFields(s)
-        } : {
-            xyz:vec('位置（格）',vm.form.xyz),
-            facing:select('朝向',{north:'北 −Z',east:'东 +X',south:'南 +Z',west:'西 −X'},vm.form.facing,()=>s.allowRotate),
-            half:select('安装面',halves,s.half,()=>s.allowFlip),
-            open:{label:'初始打开',type:'checkbox',condition:()=>s.role==='door'}
-        };
-        if (tab==='part') startVisual(currentTool || defaultVisual(s));
-    }
-    function applyInspector() {
-        const vm = partPanel.inside_vue, g = activePart();
-        if (!vm.inspector || !g || g.uuid !== vm.inspected) return;
-        try {
-            const f = vm.form;
-            if (vm.inspector === 'part') saveDefinition(g,f);
-            else setPose(g,f.xyz,ordinal(FACINGS,f.facing),f.half,f.open);
-            vm.problem = '';
-        } catch (err) {
-            if (ghost && !draft) abortPosition();
-            openInspector(g,vm.inspector);
-            vm.problem = err.message;
+        view().dockCollapsed = false;
+        if (tab === 'instance' && !isReused(group)) setMode('assembly');
+        else if (tab === 'part' && !isReused(group)) {
+            if (view().mode !== 'edit') setMode('edit');
+            else refreshViewport();
+        } else {
+            refreshViewport();
         }
     }
-    function toolForField(k,n) {
-        if (k==='role') return n==='static'?'collision':n;
-        if (['motion','travel','angle','direction','outward','pivot','ticks'].includes(k)) return 'door';
-        if (['joint','contact','reach','profile'].includes(k)) return 'coupler';
-        if (['collision','low','high'].includes(k)) return 'collision';
-        if (['layer','opacity','lamp','intensity'].includes(k)) return 'surface';
-        return null;
-    }
-    function previewField(k,n,index) {
-        if (k==='xyz') return previewPosition(index,n);
-        const tool=toolForField(k,n);
-        if (!visual || !tool) return;
-        if (tool!==visual.tool) startVisual(tool);
-        const s=read(visual.g);
-        if (index==null) s[k]=n;
-        else { s[k]=[...s[k]]; s[k][index]=n; }
+    function previewPosition(xyz, group = activePart()) {
+        if (!strip || draft || !group) return '';
+        let problem = '';
         try {
-            visual.s=settings(s);
-            if (k==='angle' || k==='travel') seekDoor(1);
-            if (k==='joint' || k==='contact') visual.selected=k;
-            drawVisual();
-        } catch (err) { strip.warning=err.message; }
-    }
-    function previewPosition(index,value) {
-        if (!strip || draft) return;
-        const vm = partPanel.inside_vue, g = activePart();
-        if (!g || vm.inspector !== 'instance' || vm.inspected !== g.uuid) return;
-        const xyz = [...vm.form.xyz];
-        xyz[index] = value;
-        try {
-            validateTargets([{group:g,xyz}]);
-            vm.problem = '';
-        } catch (err) { vm.problem = err.message; }
-        previewInstance(g,{kind:'move',xyz,q:yawOf(g),half:read(g).half});
+            validateTargets([{group, xyz}]);
+        } catch (err) { problem = err.message; }
+        previewInstance(group, {kind:'move', xyz, q:yawOf(group), half:read(group).half});
         if (gizmo) {
-            gizmo.root.position.fromArray(add(mul(xyz,16),[0,8,0]));
-            gizmo.edges.material.color.setHex(vm.problem ? 0xff4343 : 0x13d9df);
+            gizmo.root.position.fromArray(add(mul(xyz, 16), [0, 8, 0]));
+            gizmo.edges.material.color.setHex(problem ? 0xff4343 : 0x13d9df);
         }
+        return problem;
     }
     function abortPosition() {
         if (!draft) {
             cancelDraft();
             refreshViewport();
         }
-        if (visual) startVisual(visual.tool);
-        partPanel.inside_vue.problem = '';
     }
     function copyInstance() {
         const g = activePart();
@@ -1585,10 +2304,12 @@
             '_',item('删除复用实例','delete',deleteInstance)
         ] : [
             item('将右侧已选模型加入此零件','move_to_inbox',()=>adoptSelectedToRoot(g)),
+            item('添加 1×1 碰撞箱','add_box',()=>addColliderToRoot(g,false)),
+            item('按模型自动贴合碰撞箱','fit_screen',()=>fitColliderFromSelection(g)),
             '_',
-            item('零件属性与可视属性','tune',()=>openInspector(g,'part')),
-            item('实例位置与朝向','place',()=>openInspector(g,'instance')),
+            item('打开随心导属性栏','tune',()=>openInspector(g,'part')),
             item('调整基准方块','my_location',()=>setMode('anchor')),
+            item('重命名零件','drive_file_rename_outline',()=>partPanel?.inside_vue?.startRename('root',g.uuid,labelOf(g))),
             '_',
             item('在上方复用此零件','add',()=>reuseRoot(g.uuid)),
             item('放置 / 阵列复用…','view_module',place),
@@ -1598,6 +2319,22 @@
             '_',item('删除注册根零件','delete',deleteInstance)
         ];
         new Menu(actions).open(event);
+    }
+    function colliderMenu(event, rootId, boxId) {
+        const root = parts().find(g => g.uuid === rootId && !isReused(g));
+        if (!root || !Modes.edit) return;
+        const box = displayColliders(root, read(root)).find(c => c.id === boxId);
+        if (!box) return;
+        const item = (name, icon, click) => ({name, icon, click:guarded(click)});
+        new Menu([
+            item('编辑碰撞箱','tune',()=>selectSubItem(root, 'collider', boxId)),
+            item(box.enabled ? '禁用碰撞箱' : '启用碰撞箱', box.enabled ? 'visibility_off' : 'visibility', ()=>toggleColliderEnabled(root, boxId)),
+            item('重新贴合当前模型','fit_screen',()=>fitColliderFromSelection(root, boxId)),
+            item('重命名碰撞箱','drive_file_rename_outline',()=>partPanel?.inside_vue?.startRename('collider', rootId + ':' + boxId, box.name, rootId, boxId)),
+            item('复制碰撞箱','content_copy',()=>duplicateCollider(root, boxId)),
+            '_',
+            item('删除碰撞箱','delete',()=>deleteCollider(root, boxId))
+        ]).open(event);
     }
     // Keep intermediate values inside the control. One completed gesture produces
     // one undo entry. A tap enters text mode, so dragging never selects the text.
@@ -1696,12 +2433,6 @@
     };
     const axes = ['X','Y','Z'];
     const units = {travel:'格',angle:'°',ticks:'刻',reach:'格'};
-    const sections = [
-        ['基本属性','name role motion direction outward travel angle pivot ticks profile joint contact reach'],
-        ['放置设置','allowRotate allowFlip'],
-        ['碰撞与交互','collision low high'],
-        ['渲染与灯光','layer opacity lamp intensity']
-    ];
     function installPanel() {
         partStyle = Blockbench.addCSS(`
             .hx-left-nav { display:flex; flex:none; gap:3px; padding:3px 4px;
@@ -1734,19 +2465,19 @@
             #panel_hexie_parts > .hx-parts { display:flex; flex-direction:column; flex:1 1 0px;
                 min-height:0; min-width:0; overflow:hidden; padding:3px 6px 4px; }
             .hx-parts > .hx-line,.hx-parts > .hx-notice { flex:none; min-width:0; }
-            .hx-parts [title], .hx-modes [title] { box-sizing:border-box; }
-            .hx-parts .hx-line, .hx-modes { display:flex; align-items:center; gap:3px; }
-            .hx-parts button,.hx-modes button { display:flex; align-items:center; justify-content:center;
-                gap:4px; height:25px; min-width:24px; padding:0 4px; border:0; border-radius:3px;
-                background:transparent; box-shadow:none; color:var(--color-text); white-space:nowrap; }
-            .hx-parts button:hover,.hx-modes button:hover,.hx-row:hover { background:var(--color-button); }
-            .hx-parts .material-icons,.hx-modes .material-icons { font-size:16px; }
-            .hx-parts button:disabled,.hx-modes button:disabled { opacity:.4; cursor:not-allowed; }
-            .hx-parts .hx-current,.hx-parts button.hx-current,.hx-modes button.hx-current {
+            .hx-parts [title], .hx-modes [title], .hx-dock [title] { box-sizing:border-box; }
+            .hx-parts .hx-line, .hx-modes, .hx-dock-row { display:flex; align-items:center; gap:3px; }
+            .hx-parts button,.hx-modes button,.hx-dock button { display:flex; align-items:center; justify-content:center;
+                gap:4px; height:24px; min-width:22px; padding:0 4px; border:0; border-radius:3px;
+                background:transparent; box-shadow:none; color:var(--color-text); white-space:nowrap; cursor:pointer; }
+            .hx-parts button:hover,.hx-modes button:hover,.hx-dock button:hover,.hx-row:hover { background:var(--color-button); }
+            .hx-parts .material-icons,.hx-modes .material-icons,.hx-dock .material-icons { font-size:15px; }
+            .hx-parts button:disabled,.hx-modes button:disabled,.hx-dock button:disabled { opacity:.4; cursor:not-allowed; }
+            .hx-parts .hx-current,.hx-parts button.hx-current,.hx-modes button.hx-current,.hx-dock button.hx-current {
                 color:var(--color-accent_text); background:var(--color-accent); }
-            .hx-row.hx-current button,.hx-row:hover button { color:inherit; }
+            .hx-row.hx-current button,.hx-row:hover button,.hx-child-row.hx-current button { color:inherit; }
             .hx-parts .hx-pane { display:flex; flex-direction:column; min-height:0; min-width:0; overflow:hidden; }
-            .hx-parts .hx-pane-head { display:flex; align-items:center; gap:3px; flex:none; padding:2px 0; }
+            .hx-parts .hx-pane-head { display:flex; align-items:center; gap:2px; flex:none; padding:2px 0; }
             .hx-parts .hx-pane-title { display:flex; align-items:center; gap:4px; flex:1; min-width:0;
                 font-size:12px; font-weight:600; color:var(--color-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
             .hx-parts .hx-pane-title small { font-weight:400; color:var(--color-subtle_text); font-variant-numeric:tabular-nums; }
@@ -1760,21 +2491,38 @@
                 overscroll-behavior:contain; margin:3px 0 0; scrollbar-gutter:stable; }
             .hx-parts .hx-row { display:flex; border-radius:3px; align-items:center; }
             .hx-parts .hx-row button { height:23px; }
-            .hx-parts .hx-name { flex:1; min-width:0; justify-content:flex-start; text-align:left; gap:5px; }
-            .hx-parts .hx-name span,.hx-parts .hx-clip { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-            .hx-parts .hx-count,.hx-parts .hx-pos { padding:0 4px; opacity:.8; font-size:11px; font-variant-numeric:tabular-nums; }
+            .hx-parts .hx-name { flex:1; min-width:0; justify-content:flex-start; text-align:left; gap:4px; }
+            .hx-parts .hx-name span,.hx-parts .hx-clip,.hx-dock .hx-clip { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+            .hx-parts .hx-count,.hx-parts .hx-pos { padding:0 3px; opacity:.8; font-size:11px; font-variant-numeric:tabular-nums; }
             .hx-parts .hx-add-reuse { color:var(--color-accent); }
             .hx-parts .hx-row.hx-current .hx-add-reuse { color:inherit; }
-            .hx-parts .hx-off { opacity:.55; }
+            .hx-parts .hx-off { opacity:.5; }
             .hx-parts .hx-caret { min-width:18px; width:18px; padding:0; opacity:.75; }
             .hx-parts .hx-caret:hover { opacity:1; }
-            .hx-parts .hx-children { margin:0 0 3px 16px; padding-left:5px; border-left:1px solid var(--color-border); }
-            .hx-parts .hx-child-row { display:flex; align-items:center; border-radius:3px; }
+            .hx-parts .hx-children { margin:0 0 3px 14px; padding-left:5px; border-left:1px solid var(--color-border); }
+            .hx-parts .hx-child-row { display:flex; align-items:center; border-radius:3px; min-height:21px; }
             .hx-parts .hx-child-row:hover { background:var(--color-button); }
+            .hx-parts .hx-child-row.hx-current { background:var(--color-accent); color:var(--color-accent_text); }
             .hx-parts .hx-child-row button { height:21px; font-size:12px; }
-            .hx-parts .hx-child-row .material-icons { font-size:14px; opacity:.8; }
-            .hx-parts .hx-eject { opacity:.6; }
+            .hx-parts .hx-child-row .material-icons { font-size:14px; opacity:.85; }
+            .hx-parts .hx-handle-door .material-icons { color:#15aabf; }
+            .hx-parts .hx-handle-pivot .material-icons { color:#9c6ade; }
+            .hx-parts .hx-handle-contact .material-icons { color:#f08c2b; }
+            .hx-parts .hx-collider-row .material-icons { color:#e59922; }
+            .hx-parts .hx-collider-door .material-icons { color:#15aabf; }
+            .hx-parts .hx-child-row.hx-current .material-icons { color:inherit; opacity:1; }
+            .hx-parts .hx-badge { flex:none; font-size:10px; line-height:14px; padding:0 4px; border-radius:3px;
+                background:var(--color-back); color:var(--color-subtle_text); border:1px solid var(--color-border); }
+            .hx-parts .hx-badge.hx-b-glass { color:#15aabf; border-color:#15aabf66; }
+            .hx-parts .hx-badge.hx-b-cutout { color:var(--color-accent); border-color:color-mix(in srgb,var(--color-accent) 45%,transparent); }
+            .hx-parts .hx-badge.hx-b-lamp { color:#e59922; border-color:#e5992266; }
+            .hx-parts .hx-current .hx-badge { background:rgba(255,255,255,.18); color:inherit; border-color:transparent; }
+            .hx-parts .hx-eject { opacity:.55; min-width:20px; width:20px; }
             .hx-parts .hx-eject:hover { opacity:1; color:var(--color-error,#f4514e); }
+            .hx-parts .hx-eye { opacity:.65; min-width:20px; width:20px; }
+            .hx-parts .hx-eye:hover { opacity:1; }
+            .hx-parts .hx-rename-in { flex:1; min-width:0; height:21px !important; padding:0 4px !important;
+                border:1px solid var(--color-accent) !important; border-radius:3px; background:var(--color-back); color:var(--color-text); font-size:12px; }
             .hx-parts .hx-row.hx-drop-target { outline:2px solid var(--color-accent); outline-offset:-2px;
                 background:color-mix(in srgb,var(--color-accent) 24%,transparent); }
             .hx-parts .hx-pane.hx-drop-new { outline:2px dashed var(--color-accent); outline-offset:-2px;
@@ -1784,80 +2532,86 @@
             .hx-parts .hx-drop-banner { flex:none; margin:2px 0; padding:3px 6px; border-radius:4px; font-size:12px;
                 text-align:center; background:var(--color-accent); color:var(--color-accent_text); }
             .hx-parts .hx-drop-banner.hx-deny { background:var(--color-error,#f4514e); color:#fff; }
-            .hx-parts .hx-readonly-banner { display:flex; align-items:center; gap:4px; padding:4px 6px; margin:4px 0 2px;
-                border-radius:4px; background:var(--color-back); font-size:12px; color:var(--color-subtle_text); }
-            .hx-parts input,.hx-parts select,.hx-modes input { padding:2px 4px; height:24px; min-width:0; }
-            .hx-parts input[type=search],.hx-parts select { flex:1; width:100%; }
-            .hx-parts p { margin:4px 2px; color:var(--color-subtle_text); font-size:12px; line-height:1.45; }
-            .hx-parts summary { cursor:pointer; font-size:13px; padding:6px 3px; font-weight:500;
-                border-top:1px solid var(--color-border); color:var(--color-text); list-style:none; }
-            .hx-parts summary::-webkit-details-marker { display:none; }
-            .hx-parts summary i { vertical-align:middle; margin-right:4px; }
-            .hx-parts details[open] summary i { transform:rotate(90deg); }
-            .hx-parts summary:hover { background:var(--color-button); }
-            .hx-parts .hx-field { display:grid; grid-template-columns:minmax(68px,38%) minmax(0,1fr);
-                align-items:center; font-size:12px; gap:6px; margin:3px 2px 6px; min-height:26px; }
-            .hx-parts .hx-field.hx-vector { display:flex; align-items:stretch; flex-direction:column; gap:4px; }
-            .hx-parts .hx-triple { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; }
-            .hx-parts .hx-field input:not([type=checkbox]),.hx-parts .hx-field select {
-                width:100%; min-width:0; padding:2px 6px; border:1px solid transparent;
-                color:var(--color-text); background:var(--color-button); border-radius:4px; font-size:13px; }
-            .hx-parts select,.hx-parts .hx-field select {
-                appearance:none; cursor:pointer; padding-right:21px;
-                background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),
-                                 linear-gradient(135deg,currentColor 50%,transparent 50%);
-                background-position:right 10px center,right 6px center;
-                background-size:4px 4px; background-repeat:no-repeat;
-            }
-            .hx-parts .hx-field input:focus,.hx-parts .hx-field select:focus { border-color:var(--color-accent); }
-            .hx-parts .hx-field input[type=checkbox] { justify-self:end; width:17px; height:17px; margin-right:4px; }
-            .hx-parts .hx-notice { color:var(--color-subtle_text); font-size:12px; padding:3px; }
-            .hx-parts .hx-notice.hx-problem { color:var(--color-error,#e35b4e); max-height:46px; overflow:auto; }
-            .hx-parts .hx-tabs { background:var(--color-back); padding:2px; margin:3px 0 0; border-radius:5px; }
-            .hx-parts .hx-link { color:var(--color-accent); font-size:12px; }
+            .hx-parts input,.hx-parts select,.hx-modes input,.hx-dock input { padding:2px 4px; height:24px; min-width:0; }
+            .hx-parts input[type=search] { flex:1; width:100%; }
+            .hx-parts p,.hx-dock p { margin:4px 2px; color:var(--color-subtle_text); font-size:12px; line-height:1.45; }
+            .hx-parts .hx-link,.hx-dock .hx-link { color:var(--color-accent); font-size:12px; }
+            .hx-parts .hx-foot { border-top:1px solid var(--color-border); padding-top:3px; }
             .hx-num { display:flex; min-width:0; overflow:hidden; align-items:stretch;
-                border-radius:4px; background:var(--color-button); height:25px; }
+                border-radius:4px; background:var(--color-button); height:24px; }
             .hx-num:focus-within { box-shadow:inset 0 0 0 1px var(--color-accent); }
             .hx-num .hx-drag { display:flex; min-width:0; flex:1; align-items:center; justify-content:center;
-                cursor:ew-resize; user-select:none; touch-action:none; padding:0 3px; font-variant-numeric:tabular-nums; }
+                cursor:ew-resize; user-select:none; touch-action:none; padding:0 3px; font-variant-numeric:tabular-nums; font-size:12px; }
             .hx-num .hx-drag:hover,.hx-num .hx-moving { background:color-mix(in srgb,var(--color-accent) 18%,transparent); }
             .hx-drag span { text-align:center; flex:1; overflow:hidden; text-overflow:ellipsis; color:var(--color-text); }
-            .hx-drag small { font-size:11px; color:var(--color-subtle_text); }
-            .hx-num b { font-size:11px; padding:0 3px; color:var(--color-text); font-weight:500; }
-            .hx-num[data-axis=X] b { border-left:2px solid #ef626b; }
-            .hx-num[data-axis=Y] b { border-left:2px solid #72bb65; }
-            .hx-num[data-axis=Z] b { border-left:2px solid #599cf5; }
-            .hx-parts button.hx-nudge { min-width:19px; padding:0 3px; font-size:15px; }
-            .hx-parts button.hx-nudge:hover { background:var(--color-accent); color:var(--color-accent_text); }
-            .hx-num input { text-align:center; min-width:0; width:100%; flex:1; }
-            .hx-parts .hx-foot { border-top:1px solid var(--color-border); padding-top:3px; }
-            .hx-parts .hx-wide { flex:1; }
+            .hx-drag small { font-size:10px; color:var(--color-subtle_text); }
+            .hx-num b { font-size:10px; padding:0 3px; color:var(--color-text); font-weight:600; }
+            .hx-num[data-axis=X] b { border-left:2px solid #e84545; }
+            .hx-num[data-axis=Y] b { border-left:2px solid #47c45a; }
+            .hx-num[data-axis=Z] b { border-left:2px solid #3e90ff; }
+            button.hx-nudge { min-width:18px; padding:0 2px; font-size:14px; }
+            button.hx-nudge:hover { background:var(--color-accent); color:var(--color-accent_text); }
+            .hx-num input { text-align:center; min-width:0; width:100%; flex:1; font-size:12px; }
             .hx-hud { position:absolute; inset:0; z-index:6; pointer-events:none; }
             .hx-hud > * { pointer-events:auto; }
-            .hx-visual { position:absolute; bottom:12px; left:50%; transform:translateX(-50%);
-                background:var(--color-ui); color:var(--color-text); font-size:12px; padding:6px 8px;
-                border-radius:6px; box-shadow:0 2px 10px #0004; width:max-content; max-width:96%;
-                max-height:46%; overflow:auto; }
-            .hx-visual-line { display:flex; align-items:center; gap:4px; flex-wrap:wrap; margin:2px 0; }
-            .hx-visual-line:first-child { border-bottom:1px solid var(--color-border); padding-bottom:4px; }
-            .hx-visual-line button { display:flex; align-items:center; justify-content:center; gap:3px;
-                min-width:24px; padding:2px 6px; height:25px; background:transparent; border:0; border-radius:4px;
-                color:var(--color-text); white-space:nowrap; }
-            .hx-visual-line button:hover { background:var(--color-button); }
-            .hx-visual-line button.hx-current { background:var(--color-accent); color:var(--color-accent_text); }
-            .hx-visual-line .material-icons { font-size:16px; }
-            .hx-visual-line select { appearance:auto; padding:1px 5px; border-radius:3px; height:24px; font-size:12px; }
-            .hx-visual-line input[type=range] { flex:1; min-width:70px; width:130px; accent-color:var(--color-accent); }
-            .hx-visual-line .hx-readout { margin-left:auto; font-variant-numeric:tabular-nums; }
-            .hx-hint { padding:4px; color:var(--color-subtle_text); }
-            .hx-hint.hx-alert { color:var(--color-error,#f4514e); }
-            .hx-modes { position:absolute; top:6px; left:50%; transform:translateX(-50%); max-width:96%;
-                z-index:6; background:var(--color-ui); padding:3px; border-radius:5px;
-                box-shadow:0 1px 6px #0005; flex-wrap:wrap; justify-content:center; font-size:12px; }
-            .hx-modes .hx-num { width:63px; }
+            .hx-modes { position:absolute; top:6px; left:50%; transform:translateX(-50%); max-width:calc(100% - 20px);
+                z-index:7; background:var(--color-ui); padding:3px 5px; border-radius:5px;
+                box-shadow:0 1px 8px #0005; flex-wrap:wrap; justify-content:center; font-size:12px; border:1px solid var(--color-border); }
+            .hx-modes .hx-num { width:62px; }
             .hx-modes .hx-num input { width:100%; background:var(--color-back); }
             .hx-modes .hx-error { color:var(--color-error,#ff766d); width:100%; text-align:center; }
-            .hx-modes .hx-cut { border-left:1px solid var(--color-border); padding:0 5px; }
+            .hx-modes .hx-cut { border-left:1px solid var(--color-border); padding:0 5px; color:var(--color-subtle_text); }
+            .hx-modes .hx-op-wrap { display:flex; align-items:center; gap:4px; border-left:1px solid var(--color-border); padding:0 4px 0 6px; font-size:11px; color:var(--color-subtle_text); }
+            .hx-modes .hx-op-wrap input[type=range] { width:56px; height:14px; accent-color:var(--color-accent); cursor:pointer; }
+            .hx-modes .hx-op-wrap b { min-width:28px; text-align:right; color:var(--color-text); font-weight:500; font-variant-numeric:tabular-nums; }
+            /* Right-docked viewport context inspector (never touches Blockbench's right native Outliner) */
+            .hx-dock-tab { position:absolute; top:46px; right:8px; z-index:7; display:flex; align-items:center; gap:4px;
+                padding:5px 8px; border-radius:5px; background:var(--color-ui); color:var(--color-text);
+                border:1px solid var(--color-border); box-shadow:0 2px 8px #0004; font-size:12px; cursor:pointer; }
+            .hx-dock-tab:hover { background:var(--color-button); }
+            .hx-dock { position:absolute; top:44px; right:8px; bottom:10px; z-index:7; display:flex; flex-direction:column;
+                background:var(--color-ui); color:var(--color-text); border:1px solid var(--color-border);
+                border-radius:6px; box-shadow:0 3px 14px #0005; font-size:12px; overflow:hidden; max-height:calc(100% - 54px); }
+            .hx-dock-resize { position:absolute; left:0; top:0; bottom:0; width:5px; cursor:ew-resize; z-index:2; }
+            .hx-dock-resize:hover,.hx-dock-resize.hx-dragging { background:color-mix(in srgb,var(--color-accent) 45%,transparent); }
+            .hx-dock-head { display:flex; align-items:center; gap:4px; padding:5px 7px; flex:none;
+                background:var(--color-back); border-bottom:1px solid var(--color-border); }
+            .hx-dock-head b { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
+            .hx-dock-head b.hx-t-door { color:#15aabf; }
+            .hx-dock-head b.hx-t-box { color:#e59922; }
+            .hx-dock-head b.hx-t-pivot { color:#9c6ade; }
+            .hx-dock-body { flex:1 1 0px; min-height:0; overflow-y:auto; padding:6px 8px; display:flex; flex-direction:column; gap:6px; }
+            .hx-dock-sec { display:flex; flex-direction:column; gap:4px; padding-top:5px; border-top:1px solid var(--color-border); }
+            .hx-dock-sec:first-child { border-top:0; padding-top:0; }
+            .hx-dock-sec-title { display:flex; align-items:center; justify-content:space-between; font-size:11px; font-weight:600; color:var(--color-subtle_text); }
+            .hx-dock-lbl { min-width:34px; flex:none; font-size:11px; color:var(--color-subtle_text); }
+            .hx-dock-triple { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:3px; flex:1; }
+            .hx-pills { display:flex; gap:2px; flex:1; min-width:0; }
+            .hx-pills button { flex:1 1 0px; min-width:0; height:23px; font-size:11px; padding:0 3px;
+                background:var(--color-button); color:var(--color-text); border-radius:3px; border:1px solid transparent; }
+            .hx-pills button:hover { filter:brightness(1.08); }
+            .hx-pills button.hx-current { background:var(--color-accent); color:var(--color-accent_text); font-weight:500; }
+            .hx-pills button.hx-cyan { background:#1593b0; color:#fff; font-weight:500; }
+            .hx-pills button.hx-axis-x { background:#d94141; color:#fff; font-weight:600; }
+            .hx-pills button.hx-axis-y { background:#3aa84b; color:#fff; font-weight:600; }
+            .hx-pills button.hx-axis-z { background:#347de8; color:#fff; font-weight:600; }
+            .hx-pills button.hx-dimmed { opacity:.42; }
+            .hx-pills button.hx-outline { background:transparent; border-color:#1593b0; color:#15aabf; }
+            .hx-pills button.hx-kf-active { background:color-mix(in srgb,#1593b0 26%,var(--color-button)); border-color:#15aabf; color:var(--color-text); font-weight:600; }
+            .hx-dock-slider { display:flex; align-items:center; gap:5px; }
+            .hx-dock-slider input[type=range] { flex:1; min-width:50px; accent-color:var(--color-accent); cursor:pointer; }
+            .hx-dock-slider .hx-num { width:58px; flex:none; }
+            .hx-dock-notice { padding:4px 6px; border-radius:4px; font-size:11px; background:var(--color-back); color:var(--color-subtle_text); display:flex; align-items:center; gap:4px; }
+            .hx-dock-notice.hx-err { background:color-mix(in srgb,#e35b4e 18%,transparent); color:#ff766d; }
+            .hx-dock-kf-list { display:flex; flex-wrap:wrap; gap:3px; }
+            .hx-dock-kf-list button { height:21px; padding:0 6px; font-size:11px; background:var(--color-button); border-radius:3px; }
+            .hx-dock-kf-list button.hx-kf-active { background:#1593b0; color:#fff; }
+            .hx-dock-input { flex:1; min-width:0; height:24px; padding:0 6px; border-radius:4px;
+                border:1px solid var(--color-border); background:var(--color-back); color:var(--color-text); font-size:12px; }
+            .hx-dock-input:focus { border-color:var(--color-accent); outline:none; }
+            .hx-dock-done { width:100%; height:25px !important; background:var(--color-accent) !important; color:var(--color-accent_text) !important; font-weight:500; border-radius:4px !important; }
+            .hx-dock-danger { color:var(--color-error,#f4514e) !important; }
+            .hx-dock-hint { font-size:11px; color:var(--color-subtle_text); line-height:1.4; padding:2px 0; }
         `);
         partPanel = new Panel('hexie_parts',{
             name:'随心导 · 装配体',icon:'view_module',condition:inWorkspace,
@@ -1866,14 +2620,19 @@
             component:{
                 name:'hexie-parts',components:{'hx-number':numberControl},
                 data() { return {reusedRows:[],rootRows:[],active:'',activeReused:false,activeRootId:'',activeName:'',activeRootName:'',
-                    count:0,affected:1,mode:'edit',allTextures:false,dim:false,reusedQuery:'',rootQuery:'',readOnly:false,
-                    splitRatio:0.48,resizing:null,expanded:{},dropTarget:null,
-                    inspector:'',inspected:'',fields:{},form:{},problem:'',axes,units}; },
+                    count:0,affected:1,mode:'edit',allTextures:false,onlyActiveRootReused:false,
+                    subKind:'',subId:'',reusedQuery:'',rootQuery:'',readOnly:false,
+                    splitRatio:0.44,resizing:null,expanded:{},dropTarget:null,
+                    renaming:null,renameText:'',lastClick:{key:'',time:0}}; },
                 computed:{
                     filteredReused() {
+                        let list = this.reusedRows;
+                        if (this.onlyActiveRootReused && this.activeRootId) {
+                            list = list.filter(r => r.rootId === this.activeRootId);
+                        }
                         const q = this.reusedQuery.trim().toLowerCase().replace(/\s/g,'');
-                        if (!q) return this.reusedRows;
-                        return this.reusedRows.filter(r => r.name.toLowerCase().replace(/\s/g,'').includes(q)
+                        if (!q) return list;
+                        return list.filter(r => r.name.toLowerCase().replace(/\s/g,'').includes(q)
                             || r.rootName.toLowerCase().replace(/\s/g,'').includes(q)
                             || r.position.replace(/\s/g,'').includes(q));
                     },
@@ -1881,45 +2640,109 @@
                         const q = this.rootQuery.trim().toLowerCase().replace(/\s/g,'');
                         if (!q) return this.rootRows;
                         return this.rootRows.filter(r => r.name.toLowerCase().replace(/\s/g,'').includes(q)
-                            || r.position.replace(/\s/g,'').includes(q));
+                            || r.position.replace(/\s/g,'').includes(q)
+                            || r.colliders.some(c => c.name.toLowerCase().replace(/\s/g,'').includes(q)));
                     },
                     currentRoot() { return this.rootRows.find(r=>r.id===this.activeRootId); },
                     legacy() { return !this.activeReused && !!this.currentRoot?.legacy; },
-                    legacyCount() { return this.currentRoot?.legacyCount || 1; },
-                    groups() {
-                        const list = this.inspector==='part' ? sections : [['当前实例','xyz facing half open']];
-                        return list.map(([name,keys])=>({name,keys:keys.split(' ').filter(k=>{
-                            const f = this.fields[k];
-                            return f && (!f.condition || f.condition(this.form));
-                        })}));
-                    }
+                    legacyCount() { return this.currentRoot?.legacyCount || 1; }
                 },
                 methods:{
                     choose(id) {
                         const g = id ? parts().find(m=>m.uuid===id) : null;
                         if (!id || g) focusPart(g);
                     },
+                    clickRoot(row) {
+                        const now = Date.now();
+                        const key = 'root:' + row.id;
+                        if (!this.readOnly && this.lastClick.key === key && now - this.lastClick.time < 350) {
+                            this.lastClick = {key:'',time:0};
+                            this.startRename('root', row.id, row.name);
+                            return;
+                        }
+                        this.lastClick = {key, time:now};
+                        this.choose(row.id);
+                    },
+                    clickCollider(rootId, c) {
+                        const now = Date.now();
+                        const key = 'cb:' + rootId + ':' + c.id;
+                        if (!this.readOnly && this.lastClick.key === key && now - this.lastClick.time < 350) {
+                            this.lastClick = {key:'',time:0};
+                            this.startRename('collider', rootId + ':' + c.id, c.name, rootId, c.id);
+                            return;
+                        }
+                        this.lastClick = {key, time:now};
+                        const root = parts().find(m => m.uuid === rootId);
+                        if (root) selectSubItem(root, 'collider', c.id);
+                    },
+                    startRename(kind, key, current, rootId = '', boxId = '') {
+                        this.renaming = {kind, key, rootId, boxId};
+                        this.renameText = current || '';
+                        this.$nextTick(() => {
+                            const input = this.$el.querySelector('.hx-rename-in');
+                            input?.focus();
+                            input?.select();
+                        });
+                    },
+                    commitRename:guarded(function() {
+                        const r = this.renaming;
+                        if (!r) return;
+                        this.renaming = null;
+                        const text = this.renameText.trim();
+                        if (!text) return;
+                        if (r.kind === 'root') {
+                            const root = parts().find(m => m.uuid === r.key);
+                            if (root) renameRootInline(root, text);
+                        } else if (r.kind === 'collider') {
+                            const root = parts().find(m => m.uuid === r.rootId);
+                            if (root) renameColliderInline(root, r.boxId, text);
+                        }
+                    }),
+                    cancelRename() { this.renaming = null; },
                     blank:guarded(newPart),load:guarded(importPart),edit:guarded(configure),place:guarded(place),
                     reuse:guarded(reuseRoot),goRoot:guarded(editRootPart),
+                    addBox:guarded(function() {
+                        const root = parts().find(m => m.uuid === this.activeRootId);
+                        check(root, '请先在下栏选择一个注册根零件');
+                        addColliderToRoot(root, false);
+                    }),
+                    fitBox:guarded(function() {
+                        const root = parts().find(m => m.uuid === this.activeRootId);
+                        check(root, '请先在下栏选择一个注册根零件');
+                        fitColliderFromSelection(root);
+                    }),
+                    toggleBox:guarded((rootId, boxId) => {
+                        const root = parts().find(m => m.uuid === rootId);
+                        if (root) toggleColliderEnabled(root, boxId);
+                    }),
+                    delBox:guarded((rootId, boxId) => {
+                        const root = parts().find(m => m.uuid === rootId);
+                        if (root) deleteCollider(root, boxId);
+                    }),
+                    boxMenu:guarded(colliderMenu),
+                    selectHandle:guarded((rootId, kind) => {
+                        const root = parts().find(m => m.uuid === rootId);
+                        if (root) selectSubItem(root, kind);
+                    }),
                     toggleExpand(id) {
                         const next = !this.expanded[id];
                         if (this.$set) this.$set(this.expanded,id,next);
                         else this.expanded = {...this.expanded,[id]:next};
                     },
-                    selectChild:guarded(id => {
-                        const node = findNodeById(id);
-                        if (!node) return;
-                        unselectAllElements();
-                        if (typeof node.select === 'function') node.select();
-                        updateSelection();
+                    selectChild:guarded((rootId, id) => {
+                        const root = parts().find(m => m.uuid === rootId);
+                        if (root) selectSubItem(root, 'child', id);
                     }),
                     ejectChild:guarded((rootId,childId) => ejectChildFromRoot(rootId,childId)),
-                    inspectItem:guarded((id,tab)=>{
-                        const g = parts().find(m=>m.uuid===id);
-                        if (g) openInspector(g,tab);
-                    }),
-                    menu:guarded(partMenu),close:closeInspector,apply:applyInspector,link:guarded(linkLegacy),
-                    invalid(message) { this.problem=message; },
+                    startColliderDrag(e, rootId, boxId) {
+                        if (this.readOnly || e.button !== 0) return;
+                        outlinerDrag = {id:e.pointerId, x:e.clientX, y:e.clientY, collider:{rootId, boxId}, active:false, nodes:[], target:null};
+                    },
+                    toggleFilterReused() {
+                        view().onlyActiveRootReused = !view().onlyActiveRootReused;
+                        this.onlyActiveRootReused = view().onlyActiveRootReused;
+                    },
+                    menu:guarded(partMenu),link:guarded(linkLegacy),
                     startSplit(e) {
                         if (e.button !== 0) return;
                         const rect = this.$el.getBoundingClientRect();
@@ -1936,50 +2759,16 @@
                         if (!this.resizing || this.resizing.id !== e.pointerId) return;
                         this.resizing = null;
                     },
-                    options(k) {
-                        const options = this.fields[k].options;
-                        if (k !== 'outward') return options;
-                        return Object.fromEntries(Object.entries(options).filter(([key])=>key[1]!==this.form.direction[1]));
-                    },
-                    selectValue(k,n) {
-                        if (k==='collision' && n==='custom' && visual && visual.s.collision!=='custom') {
-                            const box=localCollider(visual,visual.s);
-                            this.form.low=box.slice(0,3);
-                            this.form.high=box.slice(3);
-                        }
-                        if (this.inspector==='part' && (k==='direction' || k==='motion')) {
-                            const motion = k==='motion' ? n : this.form.motion;
-                            const direction = k==='direction' ? n : this.form.direction;
-                            if (motion==='plug' && this.form.outward[1]===direction[1]) {
-                                this.form.outward = direction[1]==='z' ? '+x' : '-z';
-                            }
-                        }
-                        this.commit(k,n);
-                    },
-                    previewField,previewPosition,abortPosition,
-                    commit(k,n,index) {
-                        if (index==null) this.form[k]=n;
-                        else this.form[k].splice(index,1,n);
-                        applyInspector();
-                        if (!visual || this.problem) return;
-                        const target = toolForField(k,n);
-                        if (target && target!==visual.tool) startVisual(target);
-                    },
-                    changeText(k,value) {
-                        if (value.trim()!==this.form[k]) this.commit(k,value.trim());
-                    },
-                    inspect:guarded(tab=>openInspector(activePart(),tab)),
-                    locate:guarded(()=>setMode('anchor')),
                     toggleTextures() {
                         view().allTextures = !view().allTextures;
                         refreshParts(true);
                     }
                 },
-                template:`<div class="hx-parts" :class="{'hx-inspector':!!inspector}">
-                  <template v-if="!inspector">
+                template:`<div class="hx-parts">
                     <div class="hx-pane hx-reused-pane" :class="{'hx-drop-deny':dropTarget && dropTarget.kind==='deny'}" :style="{flex:'0 0 '+Math.round(splitRatio*100)+'%'}">
                         <div class="hx-pane-head">
-                            <div class="hx-pane-title"><i class="material-icons">content_copy</i><span>复用零件</span><small>({{ reusedRows.length }})</small></div>
+                            <div class="hx-pane-title"><i class="material-icons">content_copy</i><span>复用零件</span><small>({{ filteredReused.length }}<template v-if="filteredReused.length!==reusedRows.length">/{{ reusedRows.length }}</template>)</small></div>
+                            <button v-if="reusedRows.length" @click="toggleFilterReused" :class="{'hx-current':onlyActiveRootReused}" title="仅显示当前选中根零件的复用实例"><i class="material-icons">filter_alt</i></button>
                             <button @click="choose('')" title="装配体总览" :class="{'hx-current':!active}"><i class="material-icons">train</i></button>
                             <button v-if="!readOnly && rootRows.length" @click="place" title="批量放置 / 阵列复用"><i class="material-icons">view_module</i></button>
                         </div>
@@ -1994,11 +2783,10 @@
                                     <i class="material-icons">{{ item.icon }}</i><span>{{ item.name }}</span>
                                     <small class="hx-pos">{{ item.position }}</small>
                                 </button>
-                                <button v-if="!readOnly" @click.stop="inspectItem(item.id,'instance')" title="实例位置与朝向"><i class="material-icons">place</i></button>
                                 <button v-if="!readOnly" @click.stop="goRoot(item.rootId)" title="前往编辑对应根零件"><i class="material-icons">edit</i></button>
                                 <button v-if="!readOnly" @click.stop="menu($event,item.id)" title="更多操作"><i class="material-icons">more_horiz</i></button>
                             </div>
-                            <p v-if="!reusedRows.length">暂无复用零件。点击下方注册零件的 <b>＋</b> 按钮在此添加复用实例（仅移动位置，不可改模型）。</p>
+                            <p v-if="!reusedRows.length">暂无复用零件。点击下方根零件的 <b>＋</b> 按钮在此添加复用实例（仅移动位置，不可改模型）。</p>
                             <p v-else-if="!filteredReused.length">未找到匹配的复用零件</p>
                         </div>
                     </div>
@@ -2007,106 +2795,89 @@
                         @pointerup.stop="endSplit" @pointercancel="resizing=null"></div>
                     <div class="hx-pane hx-root-pane" :class="{'hx-drop-new':dropTarget && dropTarget.kind==='new-root'}" style="flex:1 1 0px;">
                         <div class="hx-pane-head">
-                            <div class="hx-pane-title"><i class="material-icons">widgets</i><span>注册零件</span><small>({{ rootRows.length }})</small></div>
+                            <div class="hx-pane-title"><i class="material-icons">widgets</i><span>根零件</span><small>({{ rootRows.length }})</small></div>
                             <template v-if="!readOnly">
-                                <button @click="blank" title="新建注册零件"><i class="material-icons">add</i></button>
-                                <button @click="load" title="导入模型为注册零件"><i class="material-icons">file_open</i></button>
-                                <button @click="edit" title="将右侧已选模型定义为新注册零件"><i class="material-icons">add_box</i></button>
+                                <button @click="blank" title="新建注册根零件"><i class="material-icons">add</i></button>
+                                <button @click="load" title="导入模型为根零件"><i class="material-icons">file_open</i></button>
+                                <button @click="edit" title="将右侧已选模型定义为新根零件"><i class="material-icons">add_box</i></button>
+                                <button @click="addBox" :disabled="!activeRootId" title="为当前根零件添加 1×1 碰撞箱"><i class="material-icons">check_box_outline_blank</i></button>
+                                <button @click="fitBox" :disabled="!activeRootId" title="按当前模型（或选中子模型）包围盒自动贴合碰撞箱"><i class="material-icons">fit_screen</i></button>
                             </template>
                             <button @click="toggleTextures" :title="allTextures ? '仅显示当前根零件贴图' : '显示全部贴图'">
                                 <i class="material-icons">{{ allTextures ? 'collections' : 'image' }}</i>
                             </button>
                         </div>
-                        <div v-if="dropTarget && dropTarget.kind==='root'" class="hx-drop-banner">松手将 {{ dropTarget.count }} 项加入「{{ dropTarget.name }}」</div>
-                        <div v-else-if="dropTarget && dropTarget.kind==='new-root'" class="hx-drop-banner">松手将 {{ dropTarget.count }} 项新建为注册零件</div>
+                        <div v-if="dropTarget && dropTarget.kind==='root'" class="hx-drop-banner">{{ dropTarget.collider ? '松手将碰撞箱移入「'+dropTarget.name+'」' : '松手将 '+dropTarget.count+' 项加入「'+dropTarget.name+'」' }}</div>
+                        <div v-else-if="dropTarget && dropTarget.kind==='new-root'" class="hx-drop-banner">松手将 {{ dropTarget.count }} 项新建为注册根零件</div>
                         <div class="hx-line">
-                            <input type="search" v-model="rootQuery" placeholder="搜索注册根零件 · 支持从右侧拖入模型…" @keydown.stop>
+                            <input type="search" v-model="rootQuery" placeholder="搜索根零件、碰撞箱 · 支持从右侧拖入模型…" @keydown.stop>
                         </div>
                         <div class="hx-items">
                             <template v-for="row in filteredRoots">
                                 <div :key="row.key" class="hx-row hx-root-row" :data-part-id="row.id" @contextmenu.prevent.stop="menu($event,row.id)"
-                                    :class="{'hx-current':row.id===active,'hx-off':row.disabled,'hx-drop-target':dropTarget && dropTarget.kind==='root' && dropTarget.id===row.id}">
-                                    <button class="hx-caret" @click.stop="toggleExpand(row.id)" :title="expanded[row.id]?'收起内部模型':'展开查看内部模型 ('+row.childCount+')'">
+                                    :class="{'hx-current':row.id===active && !subKind,'hx-off':row.disabled,'hx-drop-target':dropTarget && dropTarget.kind==='root' && dropTarget.id===row.id}">
+                                    <button class="hx-caret" @click.stop="toggleExpand(row.id)" :title="expanded[row.id]?'收起内部子项':'展开内部模型 / 碰撞箱 / 控制点'">
                                         <i class="material-icons">{{ expanded[row.id] ? 'expand_more' : 'chevron_right' }}</i>
                                     </button>
-                                    <button class="hx-name" @click="choose(row.id)" :title="row.name+'（根零件 · '+row.childCount+' 个模型 · 格 '+row.position+' · 可直接从右侧拖入模型）'">
+                                    <input v-if="renaming && renaming.kind==='root' && renaming.key===row.id" class="hx-rename-in"
+                                        v-model="renameText" @blur="commitRename" @keydown.stop @keydown.enter.prevent="commitRename" @keydown.esc.prevent="cancelRename">
+                                    <button v-else class="hx-name" @click="clickRoot(row)" :title="row.name+'（双击重命名 · '+row.childCount+' 个模型 · 格 '+row.position+' · 支持从右侧拖入）'">
                                         <i class="material-icons">{{ row.icon }}</i><span>{{ row.name }}</span>
+                                        <span v-if="row.lampBadge" class="hx-badge hx-b-lamp">{{ row.lampBadge }}</span>
+                                        <span v-if="row.layerBadge" class="hx-badge" :class="'hx-b-'+row.layerKind">{{ row.layerBadge }}</span>
                                         <small v-if="row.reusedCount" class="hx-count" :title="'已在上方复用 '+row.reusedCount+' 次'">×{{ row.reusedCount+1 }}</small>
                                         <small v-else class="hx-pos">{{ row.childCount }}</small>
                                     </button>
                                     <button v-if="!readOnly" class="hx-add-reuse" @click.stop="reuse(row.id)" title="在上方复用此零件并摆放位置"><i class="material-icons">add_circle_outline</i></button>
-                                    <button v-if="!readOnly" @click.stop="inspectItem(row.id,'part')" title="编辑根零件属性与可视属性"><i class="material-icons">settings</i></button>
                                     <button v-if="!readOnly" @click.stop="menu($event,row.id)" title="更多操作"><i class="material-icons">more_horiz</i></button>
                                 </div>
                                 <div v-if="expanded[row.id]" :key="row.key+'-children'" class="hx-children">
-                                    <div v-for="child in row.children" :key="child.id" class="hx-child-row">
-                                        <button class="hx-name" @click="selectChild(child.id)" :title="'选中「'+child.name+'」'">
+                                    <div v-for="h in row.handles" :key="h.kind" class="hx-child-row"
+                                        :class="['hx-handle-'+h.color, {'hx-current':row.id===active && subKind===h.kind}]">
+                                        <button class="hx-name" @click="selectHandle(row.id, h.kind)" :title="'点击选中并在 3D 视口调整'+h.label">
+                                            <i class="material-icons">{{ h.icon }}</i><span>{{ h.label }}</span>
+                                        </button>
+                                    </div>
+                                    <div v-for="child in row.children" :key="child.id" class="hx-child-row"
+                                        :style="{paddingLeft:(child.depth*10)+'px'}"
+                                        :class="{'hx-current':row.id===active && subKind==='child' && subId===child.id}">
+                                        <button class="hx-name" @click="selectChild(row.id, child.id)" :title="'选中「'+child.name+'」（可在右侧属性栏单独标记材质与车灯）'">
                                             <i class="material-icons">{{ child.icon }}</i><span>{{ child.name }}</span>
+                                            <span v-if="child.lampBadge" class="hx-badge hx-b-lamp">{{ child.lampBadge }}</span>
+                                            <span v-if="child.layerBadge" class="hx-badge" :class="'hx-b-'+child.layerKind">{{ child.layerBadge }}</span>
                                             <small v-if="child.count" class="hx-pos">{{ child.count }}</small>
                                         </button>
-                                        <button v-if="!readOnly" class="hx-eject" @click.stop="ejectChild(row.id,child.id)" title="移出此零件（退回右侧大纲顶层）">
+                                        <button v-if="!readOnly && child.direct" class="hx-eject" @click.stop="ejectChild(row.id,child.id)" title="移出此零件（退回右侧原版大纲顶层）">
                                             <i class="material-icons">close</i>
                                         </button>
                                     </div>
-                                    <p v-if="!row.children.length">空零件 · 直接从右侧大纲把模型拖到上方行名即可加入</p>
+                                    <div v-for="cb in row.colliders" :key="cb.id" class="hx-child-row hx-collider-row"
+                                        :class="{'hx-collider-door':cb.door,'hx-off':!cb.enabled,'hx-current':row.id===active && subKind==='collider' && subId===cb.id}"
+                                        @pointerdown="startColliderDrag($event, row.id, cb.id)"
+                                        @contextmenu.prevent.stop="boxMenu($event, row.id, cb.id)">
+                                        <input v-if="renaming && renaming.kind==='collider' && renaming.key===row.id+':'+cb.id" class="hx-rename-in"
+                                            v-model="renameText" @blur="commitRename" @keydown.stop @keydown.enter.prevent="commitRename" @keydown.esc.prevent="cancelRename">
+                                        <button v-else class="hx-name" @click="clickCollider(row.id, cb)" :title="cb.name+'（双击重命名 · 可拖到其他根零件 · 右键更多）'">
+                                            <i class="material-icons">{{ cb.door ? 'sensor_door' : 'crop_free' }}</i><span>{{ cb.name }}</span>
+                                        </button>
+                                        <button v-if="!readOnly" class="hx-eye" @click.stop="toggleBox(row.id, cb.id)" :title="cb.enabled?'禁用此碰撞箱':'启用此碰撞箱'">
+                                            <i class="material-icons">{{ cb.enabled ? 'visibility' : 'visibility_off' }}</i>
+                                        </button>
+                                        <button v-if="!readOnly" class="hx-eject" @click.stop="delBox(row.id, cb.id)" title="删除此碰撞箱">
+                                            <i class="material-icons">close</i>
+                                        </button>
+                                    </div>
+                                    <p v-if="!row.children.length && !row.colliders.length && !row.handles.length">空零件 · 直接从右侧原版大纲把模型拖到上方行名即可加入</p>
                                 </div>
                             </template>
-                            <p v-if="!rootRows.length">新建、导入，或直接把右侧大纲的模型拖到这里创建注册零件。</p>
-                            <p v-else-if="!filteredRoots.length">未找到注册零件</p>
+                            <p v-if="!rootRows.length">新建、导入，或直接把右侧原版大纲的模型拖到这里创建根零件。</p>
+                            <p v-else-if="!filteredRoots.length">未找到注册根零件</p>
                         </div>
                         <div class="hx-line hx-foot" v-if="legacy && !readOnly">
                             <span class="hx-clip">检测到 {{ legacyCount }} 件相同旧版零件</span>
                             <button class="hx-link" @click="link" title="关联相同的旧版零件（第 1 件为根零件，其余进入上方复用）">关联 {{ legacyCount }} 件</button>
                         </div>
                     </div>
-                  </template>
-                  <template v-else-if="active">
-                    <div class="hx-line">
-                        <button @click="close" title="返回双大纲"><i class="material-icons">arrow_back</i></button>
-                        <b class="hx-clip">{{ activeName }}</b>
-                        <button v-if="!activeReused" @click="locate" title="调整基准方块"><i class="material-icons">my_location</i>基准</button>
-                    </div>
-                    <div v-if="!activeReused" class="hx-line hx-tabs">
-                        <button class="hx-wide" :class="{'hx-current':inspector==='part'}" @click="inspect('part')">零件属性</button>
-                        <button class="hx-wide" :class="{'hx-current':inspector==='instance'}" @click="inspect('instance')">实例位置</button>
-                    </div>
-                    <div v-else class="hx-readonly-banner">
-                        <span class="hx-clip">复用件不可改模型与属性</span>
-                        <button class="hx-link" @click="goRoot(activeRootId)">编辑根零件</button>
-                    </div>
-                    <div v-if="problem" class="hx-notice hx-problem" role="alert" @click="problem=''">{{ problem }}</div>
-                    <div v-else-if="legacy && inspector==='part'" class="hx-line hx-notice">
-                        <span class="hx-clip">仅修改当前件</span>
-                        <button class="hx-link" @click="link" title="将这组旧版零件设为关联实例，可撤销">关联 {{ legacyCount }} 件</button>
-                    </div>
-                    <div v-else class="hx-notice">{{ inspector==='part' && affected>1 ? '根零件 · 同步 '+(affected-1)+' 个复用件' : '仅当前实例位置' }} · 即时生效 · Ctrl+Z 撤销</div>
-                    <div class="hx-items" :key="inspector" @keydown.esc="close">
-                        <details v-for="(section,index) in groups" :key="section.name" :open="index===0">
-                            <summary><i class="material-icons">chevron_right</i>{{ section.name }}</summary>
-                            <div v-for="k in section.keys" :key="k" class="hx-field" :class="{'hx-vector':fields[k].type==='vector'}">
-                                <span>{{ fields[k].label }}</span>
-                                <select v-if="fields[k].type==='select'" :aria-label="fields[k].label" v-model="form[k]" @change="selectValue(k,$event.target.value)">
-                                    <option v-for="(text,id) in options(k)" :value="id" :key="id">{{ text }}</option>
-                                </select>
-                                <div v-else-if="fields[k].type==='vector'" class="hx-triple">
-                                    <hx-number v-for="(v,i) in form[k]" :key="i" :axis="axes[i]" :label="fields[k].label+' '+axes[i]"
-                                        :value="v" :step="k==='xyz'?1:0.0625" :integer="k==='xyz'"
-                                        @preview="previewField(k,$event,i)" @abort="abortPosition"
-                                        @commit="commit(k,$event,i)" @invalid="invalid"/>
-                                </div>
-                                <hx-number v-else-if="fields[k].type==='number'" :value="form[k]" :label="fields[k].label"
-                                    :unit="units[k]" :integer="k==='ticks'" :min="fields[k].min" :max="fields[k].max"
-                                    :step="fields[k].step" @preview="previewField(k,$event)" @abort="abortPosition"
-                                    @commit="commit(k,$event)" @invalid="invalid"/>
-                                <input v-else-if="fields[k].type==='checkbox'" type="checkbox" :aria-label="fields[k].label"
-                                    v-model="form[k]" @change="apply">
-                                <input v-else type="text" :aria-label="fields[k].label" :value="form[k]" @change="changeText(k,$event.target.value)"
-                                    @keydown.stop @keydown.enter.prevent="$event.target.blur()" @keydown.esc="$event.target.value=form[k];$event.target.blur()">
-                            </div>
-                            <p v-if="index===0 && form.role==='door' && form.motion==='plug'">塞拉门固定推出 1/16 格</p>
-                        </details>
-                    </div>
-                  </template>
                 </div>`
             }
         });
@@ -2261,7 +3032,7 @@
             const assets = new Assets();
             const list = groups.map(g => {
                 const info = {name:labelOf(g), xyz:cellOf(g), q:yawOf(g), s:read(g)};
-                try { return {...info, ...collectMesh(g,assets)}; }
+                try { return {...info, ...collectMesh(g,assets,info.s)}; }
                 catch (err) { throw new Error(g.name + ' · ' + err.message); }
             });
             const {bytes, proxies} = archive(list,assets,meta);
@@ -2271,32 +3042,21 @@
             }, () => Blockbench.showQuickMessage('已导出 ' + list.length + ' 件，' + proxies + ' 个碰撞代理，' + assets.entries.size + ' 份资源',5000));
         });
     }
-    // Workbench property tools. Helpers use assembly coordinates, while the
-    // saved door, coupler and collider fields remain in the original part frame.
+    // Workbench 3D overlay & gizmo engine (aligned with CRH-HeXie ModelWorkbenchGizmoEngine).
+    // Helpers use assembly coordinates, while saved part/collider/keyframe fields stay in root part frame.
     let visual = null, visualDrag = null;
-    const colors = [0xf15c69,0x72d269,0x549aff];
-    const turquoise = 0x22dfd0, gold = 0xffbd42;
+    const colors = [0xe84545,0x47c45a,0x3e90ff];
+    const turquoise = 0x22dfd0, gold = 0xffbd42, orange = 0xf5b72b, orangeSel = 0xffa624;
     const clamp = (x,lo,hi) => Math.max(lo,Math.min(x,hi));
     const V = a => new THREE.Vector3().fromArray(a);
     const unit = (i,sign=1) => new THREE.Vector3().setComponent(i,sign);
     const axisVector = k => unit(k >> 1,k%2 ? -1 : 1);
     const reverseAxis = k => (k[0]==='+'?'-':'+')+k[1];
-    function defaultVisual(s) {
-        return s.role!=='static' ? s.role : s.lamp!=='off' || s.layer==='glass' ? 'surface' : 'collision';
-    }
     function visualBounds(g) {
         try {
             const box=collectMesh(g);
             return [...box.min,...box.max].every(Number.isFinite) ? box : null;
         } catch { return null; } // Empty/unfinished parts still have a usable anchor cell.
-    }
-    function localCollider(v,s) {
-        if (s.collision==='custom') return [...s.low,...s.high];
-        if (s.collision==='cell' || !v.bounds) return [0,0,0,1,1,1];
-        try {
-            const box = collisionBox({...v.bounds,q:0,s:{...s,collision:'bounds'}});
-            return s.half==='top' ? transformBox(box,([x,y,z])=>[x,1-y,z]) : box;
-        } catch { return [0,0,0,1,1,1]; }
     }
     function orientedPoint(v,p) {
         return V(v.g.origin).addScaledVector(V(rotate([p[0],v.s.half==='top'?1-p[1]:p[1],p[2]],v.q)),16);
@@ -2314,440 +3074,682 @@
         v.handles.length=0;
         v.axes.root.visible=false;
     }
+    function disposePreviewModel(v) {
+        if (!v) return;
+        if (v.hidden) { v.hidden.visible = v.visible; v.hidden = null; }
+        if (v.materials) { for (const m of v.materials) m.dispose(); v.materials = null; }
+        if (v.preview) { v.preview.parent?.remove(v.preview); v.preview = null; v.model = null; }
+    }
     function endVisual() {
-        if (strip) { strip.tool=''; strip.playing=false; strip.picking=false; }
+        if (strip) { strip.picking=false; strip.warning=''; }
         if (!visual) return;
         const v=visual;
         visual=visualDrag=null;
         if (v.hoverCanvas) v.hoverCanvas.style.cursor=v.oldCursor;
-        if (v.hidden) v.hidden.visible=v.visible;
-        if (v.materials) for (const m of v.materials) m.dispose();
+        disposePreviewModel(v);
         clearOverlay(v);
         disposeGizmo(v.axes);
         v.root.parent?.remove(v.root);
     }
-    // Only helper-owned materials are modified. Geometry, UVs and the original
-    // Blockbench texture materials stay intact when previewing appearance.
-    function appearance(v) {
-        if (!v.preview) return;
-        const s=v.s;
-        if (!v.materials) {
-            v.materials=[];
-            const convert=m=>{
-                const temp=new THREE.MeshBasicMaterial({
-                    map:m?.map || m?.uniforms?.map?.value || null,
-                    color:m?.color?.clone?.() || 0xffffff,side:THREE.DoubleSide
-                });
-                temp.userData.base=temp.color.clone();
-                v.materials.push(temp);
-                return temp;
-            };
-            v.preview.traverse(obj=>{
-                if (obj.isMesh) obj.material=Array.isArray(obj.material) ? obj.material.map(convert) : convert(obj.material);
+    function ensurePreviewModel(v) {
+        const st = view();
+        const need = st.previewSurface || st.doorPlaying || st.doorProgress > 1e-4 || st.subKind === 'keyframe';
+        if (!need) { disposePreviewModel(v); return; }
+        if (!v.preview) {
+            v.model = previewModel(v.g);
+            v.preview = new THREE.Group();
+            v.preview.add(v.model);
+            v.root.add(v.preview);
+            v.hidden = v.g.mesh;
+            v.visible = v.hidden.visible;
+            v.preview.visible = v.visible !== false;
+            v.hidden.visible = false;
+            v.materials = [];
+            v.meshSurfaces = [];
+            v.preview.traverse(obj => {
+                if (!obj.isMesh) return;
+                const convert = m => {
+                    const temp = new THREE.MeshBasicMaterial({
+                        map:m?.map || m?.uniforms?.map?.value || null,
+                        color:m?.color?.clone?.() || 0xffffff, side:THREE.DoubleSide
+                    });
+                    temp.userData.base = temp.color.clone();
+                    v.materials.push(temp);
+                    return temp;
+                };
+                const mats = Array.isArray(obj.material) ? obj.material.map(convert) : [convert(obj.material)];
+                obj.material = Array.isArray(obj.material) ? mats : mats[0];
+                v.meshSurfaces.push({el: obj.userData.sourceEl, mats});
             });
         }
-        for (const m of v.materials) {
-            m.color.copy(m.userData.base);
-            if (s.lamp!=='off') m.color.multiplyScalar(s.intensity);
-            m.opacity=s.layer==='glass' ? s.opacity : 1;
-            m.transparent=s.layer==='glass' || s.layer==='auto';
-            m.alphaTest=s.layer==='cutout'?0.5:0.01;
-            m.depthWrite=s.layer!=='glass';
-            m.needsUpdate=true;
+        applyAppearance(v);
+        updateVisualPose(v);
+    }
+    // Shade every child mesh according to its effective (inherited or overridden) hexie_surface.
+    function applyAppearance(v) {
+        if (!v.preview || !v.meshSurfaces) return;
+        const previewSurf = view().previewSurface;
+        for (const {el, mats} of v.meshSurfaces) {
+            const surf = previewSurf && el ? effectiveSurface(el, v.g, v.s) : defaults;
+            for (const m of mats) {
+                m.color.copy(m.userData.base);
+                if (previewSurf && surf.lamp !== 'off') m.color.multiplyScalar(surf.intensity);
+                m.opacity = previewSurf && surf.layer === 'glass' ? surf.opacity : 1;
+                m.transparent = previewSurf && (surf.layer === 'glass' || surf.layer === 'auto');
+                m.alphaTest = previewSurf && surf.layer === 'cutout' ? 0.5 : 0.01;
+                m.depthWrite = !(previewSurf && surf.layer === 'glass');
+                m.needsUpdate = true;
+            }
         }
     }
-    function visualObject(v,obj,point,order=1100) {
+    function visualObject(v,obj,point,order=1100,depthTest=false) {
         obj.raycast=()=>{};
         obj.renderOrder=order;
-        obj.material.depthTest=false;
+        obj.material.depthTest=depthTest;
         obj.material.depthWrite=false;
         obj.material.transparent=true;
         if (point) obj.position.copy(point);
         v.overlay.add(obj);
         return obj;
     }
-    function line(v,points,color,opacity=1) {
+    function line(v,points,color,opacity=1,order=1100,depthTest=false) {
         const geo=new THREE.BufferGeometry().setFromPoints(points);
-        return visualObject(v,new THREE.Line(geo,new THREE.LineBasicMaterial({color,opacity})));
+        return visualObject(v,new THREE.Line(geo,new THREE.LineBasicMaterial({color,opacity})),null,order,depthTest);
     }
     function handle(v,point,color,action,round=false) {
         const geo=round?new THREE.SphereGeometry(0.55,16,10):new THREE.BoxGeometry(1,1,1);
-        const obj=visualObject(v,new THREE.Mesh(geo,new THREE.MeshBasicMaterial({color})),point,1110);
+        const obj=visualObject(v,new THREE.Mesh(geo,new THREE.MeshBasicMaterial({color})),point,1115);
         v.handles.push({obj,point,...action});
     }
     function axesAt(v,point,key) {
         v.axes.root.position.copy(point);
         v.axes.root.visible=true;
-        v.axes.root.traverse(obj=>obj.renderOrder=1105);
+        v.axes.root.traverse(obj=>obj.renderOrder=1110);
         v.axisKey=key;
     }
-    function showCollider(v) {
-        const s=v.s, local=localCollider(v,s);
-        const box=collisionBox({s:{...s,collision:'custom',low:local.slice(0,3),high:local.slice(3)},q:v.q});
-        const center=V(v.g.origin).add(V(mul(sub(add(box.slice(0,3),box.slice(3)),[1,0,1]),8)));
-        const size=mul(sub(box.slice(3),box.slice(0,3)),16);
-        const off=s.collision==='none';
-        let conflict=false;
-        if (!off) {
+    function drawReferenceGrid(v) {
+        const ox = v.g.origin[0], oy = v.g.origin[1] + 0.04, oz = v.g.origin[2];
+        const half = 6 * 16;
+        for (let i = -6; i <= 6; i++) {
+            if (i === 0) continue;
+            const op = i % 2 === 0 ? 0.36 : 0.18;
+            const d = i * 16;
+            line(v, [V([ox+d, oy, oz-half]), V([ox+d, oy, oz+half])], 0xb8c2d1, op, 990, true);
+            line(v, [V([ox-half, oy, oz+d]), V([ox+half, oy, oz+d])], 0xb8c2d1, op, 990, true);
+        }
+        // Golden 1x1 anchor footprint
+        const by = oy + 0.04;
+        line(v, [
+            V([ox-8, by, oz-8]), V([ox+8, by, oz-8]),
+            V([ox+8, by, oz+8]), V([ox-8, by, oz+8]), V([ox-8, by, oz-8])
+        ], 0xffd95a, 0.9, 992, true);
+        // Red X and Blue Z center axes
+        const ay = oy + 0.06;
+        line(v, [V([ox-half, ay, oz]), V([ox+half, ay, oz])], 0xf24752, 0.85, 993, true);
+        line(v, [V([ox, ay, oz-half]), V([ox, ay, oz+half])], 0x4794fa, 0.85, 993, true);
+    }
+    function resolveColliderList(v, s) {
+        if (Array.isArray(s.colliders)) return s.colliders;
+        if (s.collision === 'none') return [];
+        if (s.collision === 'cell') return [{id:'legacy_cell', name:'基准格碰撞箱', low:[0,0,0], high:[1,1,1], enabled:true}];
+        if (s.collision === 'custom') return [{id:'legacy_custom', name:'碰撞箱_1', low:[...s.low], high:[...s.high], enabled:true}];
+        const b = v.bounds;
+        if (!b) return [{id:'legacy_bounds', name:'自动贴合外框', low:[0,0,0], high:[1,1,1], enabled:true}];
+        const raw = collisionBox({s:{...s, colliders:null, collision:'bounds'}, q:0, min:b.min, max:b.max});
+        const local = s.half === 'top' ? transformBox(raw, ([x,y,z]) => [x,1-y,z]) : raw;
+        return [{id:'legacy_bounds', name:'自动贴合外框', low:local.slice(0,3), high:local.slice(3), enabled:true}];
+    }
+    function drawColliders(v, pose, progress) {
+        const st = view(), s = v.s;
+        const selectedId = st.subKind === 'collider' ? st.subId : '';
+        if (!st.showColliders && !selectedId) return;
+        const list = resolveColliderList(v, s);
+        if (!list.length) return;
+        const reserved = new Set(parts().filter(g => g !== v.g && g.export !== false).map(g => cellOf(g).join()));
+        const xyz = cellOf(v.g);
+        const isDoor = s.role === 'door';
+        for (const item of list) {
+            const isSel = item.id === selectedId;
+            if (!item.enabled && !isSel) continue;
+            let orientedBox;
             try {
-                const reserved=new Set(parts().filter(g=>g!==v.g && g.export!==false).map(g=>cellOf(g).join()));
-                const xyz=cellOf(v.g);
-                const hit=proxies(box,oriented(s,v.q)).find(p=>reserved.has(add(p.delta,xyz).join()));
-                if (hit) {
-                    conflict=true;
-                    strip.warning='碰撞占用了其他基准格 ('+add(hit.delta,xyz).join(', ')+')';
+                orientedBox = transformBox([...item.low, ...item.high], ([x,y,z]) => rotate([x, s.half==='top'?1-y:y, z], v.q));
+            } catch { continue; }
+            let conflict = false;
+            if (item.enabled) {
+                try {
+                    const hit = proxies([orientedBox], pose).find(p => reserved.has(add(p.delta, xyz).join()));
+                    if (hit) {
+                        conflict = true;
+                        strip.warning = '碰撞「' + item.name + '」占用了其他基准格 (' + add(hit.delta, xyz).join(', ') + ')';
+                    }
+                } catch (err) { conflict = true; strip.warning = err.message; }
+            }
+            const shownBox = isDoor && progress > 1e-4 ? animatedBox(orientedBox, pose, progress) : orientedBox;
+            const center = V(v.g.origin).add(V(mul(sub(add(shownBox.slice(0,3), shownBox.slice(3)), [1,0,1]), 8)));
+            const size = mul(sub(shownBox.slice(3), shownBox.slice(0,3)), 16);
+            const color = conflict ? 0xf74746 : !item.enabled ? 0x9aa5b5 : isSel ? orangeSel : isDoor ? turquoise : orange;
+            const geometry = new THREE.BoxGeometry(...size);
+            visualObject(v, new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+                color, opacity: !item.enabled ? 0.05 : isSel ? 0.22 : 0.11
+            })), center, isSel ? 1098 : 1094);
+            visualObject(v, new THREE.LineSegments(new THREE.EdgesGeometry(geometry), new THREE.LineBasicMaterial({
+                color, opacity: !item.enabled ? 0.45 : isSel ? 1 : 0.78
+            })), center, isSel ? 1099 : 1095);
+            if (isSel && progress <= 1e-4) {
+                for (let i = 0; i < 3; i++) for (const sign of [-1, 1]) {
+                    const pt = center.clone().addScaledVector(unit(i), sign * size[i] / 2);
+                    handle(v, pt, colors[i], {key:'face', boxId:item.id, dir:unit(i), sign});
                 }
-            } catch (err) { conflict=true; strip.warning=err.message; }
-        }
-        const color=conflict?0xf74746:off?0xa8b5c8:turquoise;
-        const geometry=new THREE.BoxGeometry(...size);
-        visualObject(v,new THREE.Mesh(geometry,new THREE.MeshBasicMaterial({color,opacity:off?0.045:0.16})),center,1098);
-        visualObject(v,new THREE.LineSegments(new THREE.EdgesGeometry(geometry),
-            new THREE.LineBasicMaterial({color,opacity:off?0.65:1})),center,1099);
-        for (let i=0;i<3;i++) for (const sign of [-1,1]) {
-            const point=center.clone().addScaledVector(unit(i),sign*size[i]/2);
-            handle(v,point,colors[i],{key:'face',dir:unit(i),sign});
-        }
-        handle(v,center,turquoise,{key:'box'},true);
-        axesAt(v,center,'box');
-        strip.measure=size.map(x=>+(x/16).toFixed(3)).join(' × ')+' 格';
-    }
-    function doorHandles(v) {
-        const s=v.s,pose=oriented(s,v.q);
-        const direction=axisVector(pose.move);
-        if (s.motion!=='folding') {
-            const center=modelCenter(v);
-            const start=center.clone();
-            if (s.motion==='plug') start.add(axisVector(pose.out));
-            const end=start.clone().addScaledVector(direction,16*s.travel);
-            line(v,[center,start,end],gold);
-            handle(v,center,turquoise,{key:'progress'},true);
-            handle(v,end,gold,{key:'travel',dir:direction},true);
-            strip.measure=s.travel+' 格';
-        } else {
-            const p=orientedPoint(v,s.pivot);
-            line(v,[p.clone().addScaledVector(direction,-16),p.clone().addScaledVector(direction,16)],turquoise);
-            const radial=modelCenter(v).sub(p);
-            radial.addScaledVector(direction,-radial.dot(direction));
-            if (radial.length()<0.001) radial.copy(unit(Math.abs(direction.x)>0.5?2:0));
-            radial.setLength(clamp(radial.length(),10,48));
-            const at=deg=>p.clone().add(radial.clone().applyAxisAngle(direction,deg*Math.PI/180));
-            const pts=Array.from({length:65},(_,i)=>at(s.angle*i/64));
-            line(v,[p,pts[0]],gold,0.5);
-            line(v,pts,gold);
-            line(v,[p,pts[64]],gold,0.7);
-            handle(v,pts[64],gold,{key:'angle',center:p,axis:direction,radial},true);
-            handle(v,p,turquoise,{key:'pivot'},true);
-            axesAt(v,p,'pivot');
-            strip.measure=s.angle+'°';
+                handle(v, center, orangeSel, {key:'box', boxId:item.id}, true);
+                axesAt(v, center, 'box');
+            }
         }
     }
-    function couplerHandles(v) {
-        const joint=orientedPoint(v,v.s.joint),contact=orientedPoint(v,v.s.contact);
-        const dir=contact.clone().sub(joint);
-        if (dir.lengthSq()<1e-10) dir.copy(V(rotate([0,0,-1],v.q)));
+    function drawFoldingHinge(v, pose) {
+        const st = view(), s = v.s;
+        if (s.role !== 'door' || s.motion !== 'folding') return;
+        const isSel = st.subKind === 'hinge';
+        const rodCol = isSel ? 0x2ef0ff : 0xffb820;
+        const capCol = isSel ? 0xffe040 : 0xffcc3d;
+        const arcCol = isSel ? 0x59f5ff : 0xffc233;
+        const p = orientedPoint(v, s.pivot);
+        const dir = axisVector(pose.move);
+        const axisIdx = pose.move >> 1;
+        const axVec = unit(axisIdx, 1);
+        // Orthonormal basis (u, v) perpendicular to signed rotation axis dir (u x v = +dir)
+        const basisMap = [
+            [[0,1,0],[0,0,1]], [[0,1,0],[0,0,-1]],
+            [[1,0,0],[0,0,-1]], [[1,0,0],[0,0,1]],
+            [[1,0,0],[0,1,0]], [[1,0,0],[0,-1,0]]
+        ];
+        const [uArr, vArr] = basisMap[pose.move];
+        const uVec = V(uArr), vVec = V(vArr);
+        let lo = axisIdx === 1 ? -3.2 : -12.8, hi = axisIdx === 1 ? 28.8 : 12.8;
+        if (v.bounds) {
+            const pMin = orientedPoint(v, [v.bounds.min[0], s.half==='top'?1-v.bounds.max[1]:v.bounds.min[1], v.bounds.min[2]]);
+            const pMax = orientedPoint(v, [v.bounds.max[0], s.half==='top'?1-v.bounds.min[1]:v.bounds.max[1], v.bounds.max[2]]);
+            const a0 = pMin.clone().sub(p).dot(axVec), a1 = pMax.clone().sub(p).dot(axVec);
+            lo = Math.min(Math.min(a0, a1) - 2.4, -2.4);
+            hi = Math.max(Math.max(a0, a1) + 2.4, 2.4);
+            if (hi - lo < 9.6) { const mid = (lo + hi) / 2; lo = mid - 4.8; hi = mid + 4.8; }
+        }
+        const p0 = p.clone().addScaledVector(axVec, lo);
+        const p1 = p.clone().addScaledVector(axVec, hi);
+        line(v, [p0, p1], rodCol, 0.98, 1102);
+        // 4 barrel sleeve lines
+        const sr = isSel ? 0.45 : 0.35;
+        for (const [su, sv] of [[sr,0],[-sr,0],[0,sr],[0,-sr]]) {
+            const off = uVec.clone().multiplyScalar(su).addScaledVector(vVec, sv);
+            line(v, [p0.clone().add(off), p1.clone().add(off)], capCol, 0.85, 1101);
+        }
+        // End caps
+        const capSz = isSel ? 1.5 : 1.2;
+        const capGeo = new THREE.BoxGeometry(capSz, capSz, capSz);
+        visualObject(v, new THREE.Mesh(capGeo, new THREE.MeshBasicMaterial({color:capCol, opacity:0.92})), p0, 1103);
+        visualObject(v, new THREE.Mesh(capGeo.clone(), new THREE.MeshBasicMaterial({color:capCol, opacity:0.92})), p1, 1103);
+        // Center diamond octahedron
+        const dr = isSel ? 1.7 : 1.3;
+        const dTop = p.clone().addScaledVector(axVec, dr), dBot = p.clone().addScaledVector(axVec, -dr);
+        const ring = [
+            p.clone().addScaledVector(uVec, dr), p.clone().addScaledVector(vVec, dr),
+            p.clone().addScaledVector(uVec, -dr), p.clone().addScaledVector(vVec, -dr)
+        ];
+        for (let i = 0; i < 4; i++) {
+            const cur = ring[i], nxt = ring[(i + 1) & 3];
+            line(v, [dTop, cur], rodCol, 0.95, 1103);
+            line(v, [dBot, cur], rodCol, 0.95, 1103);
+            line(v, [cur, nxt], capCol, 0.9, 1103);
+        }
+        // 90-degree swing direction arc + arrowhead at mid-span
+        const mid = p.clone().addScaledVector(axVec, (lo + hi) * 0.5);
+        const arcR = 5.8;
+        const arcPts = Array.from({length:17}, (_, i) => {
+            const ang = (Math.PI * 0.5 * i) / 16;
+            return mid.clone().addScaledVector(uVec, Math.cos(ang) * arcR).addScaledVector(vVec, Math.sin(ang) * arcR);
+        });
+        line(v, arcPts, arcCol, 0.95, 1103);
+        const tip = arcPts[arcPts.length - 1];
+        const wingA = tip.clone().addScaledVector(uVec, 1.5).addScaledVector(vVec, 1.0);
+        const wingB = tip.clone().addScaledVector(uVec, 1.5).addScaledVector(vVec, -1.0);
+        line(v, [tip, wingA], arcCol, 0.95, 1103);
+        line(v, [tip, wingB], arcCol, 0.95, 1103);
+        if (isSel) {
+            handle(v, p, turquoise, {key:'pivot'}, true);
+            axesAt(v, p, 'pivot');
+        }
+    }
+    function drawCouplerGuides(v, pose) {
+        const st = view(), s = v.s;
+        if (s.role !== 'coupler') return;
+        const selPivot = st.subKind === 'coupler_pivot';
+        const selContact = st.subKind === 'coupler_contact';
+        const joint = orientedPoint(v, s.joint);
+        const contact = orientedPoint(v, s.contact);
+        const dir = contact.clone().sub(joint);
+        if (dir.lengthSq() < 1e-10) dir.copy(V(rotate([0, 0, -1], v.q)));
         dir.normalize();
-        const end=contact.clone().addScaledVector(dir,v.s.reach*16);
-        line(v,[joint,contact],gold);
-        line(v,[contact,end],turquoise,0.8);
-        handle(v,joint,gold,{key:'joint'},true);
-        handle(v,contact,turquoise,{key:'contact'});
-        handle(v,end,0xc594ff,{key:'reach',dir},true);
-        axesAt(v,v.selected==='joint'?joint:contact,v.selected);
-        strip.measure='伸长 '+v.s.reach+' 格';
+        const end = contact.clone().addScaledVector(dir, s.reach * 16);
+        // Lever arm link + reach extension line
+        line(v, [joint, contact], 0x73ebdc, 0.82, 1101);
+        line(v, [contact, end], 0xc594ff, 0.85, 1101);
+        // 1. Vertical coupler pivot rod + caps + center diamond
+        const pCol = selPivot ? 0xffe033 : 0x24e0bd;
+        const hh = 5.8;
+        const pBot = joint.clone().add(V([0, -hh, 0])), pTop = joint.clone().add(V([0, hh, 0]));
+        line(v, [pBot, pTop], pCol, 0.98, 1102);
+        const capSz = selPivot ? 1.5 : 1.2;
+        const capGeo = new THREE.BoxGeometry(capSz, capSz, capSz);
+        visualObject(v, new THREE.Mesh(capGeo, new THREE.MeshBasicMaterial({color:pCol, opacity:0.92})), pBot, 1103);
+        visualObject(v, new THREE.Mesh(capGeo.clone(), new THREE.MeshBasicMaterial({color:pCol, opacity:0.92})), pTop, 1103);
+        const dr = selPivot ? 1.6 : 1.2;
+        const ring = [
+            joint.clone().add(V([dr,0,0])), joint.clone().add(V([0,0,dr])),
+            joint.clone().add(V([-dr,0,0])), joint.clone().add(V([0,0,-dr]))
+        ];
+        const dTop = joint.clone().add(V([0,dr,0])), dBot = joint.clone().add(V([0,-dr,0]));
+        for (let i = 0; i < 4; i++) {
+            line(v, [dTop, ring[i]], pCol, 0.95, 1103);
+            line(v, [dBot, ring[i]], pCol, 0.95, 1103);
+            line(v, [ring[i], ring[(i+1)&3]], pCol, 0.85, 1103);
+        }
+        // 2. Contact mating plane quad + crosshair + outward arrow
+        const cCol = selContact ? 0xffeb3d : 0xff6b2e;
+        const fVec = [[0,0,-1],[1,0,0],[0,0,1],[-1,0,0]][pose.facing];
+        const fx = fVec[0], fz = fVec[2], rx = -fz, rz = fx;
+        const qr = 2.9;
+        const c00 = contact.clone().add(V([-rx*qr, -qr, -rz*qr]));
+        const c10 = contact.clone().add(V([rx*qr, -qr, rz*qr]));
+        const c11 = contact.clone().add(V([rx*qr, qr, rz*qr]));
+        const c01 = contact.clone().add(V([-rx*qr, qr, -rz*qr]));
+        line(v, [c00, c10, c11, c01, c00], cCol, 0.96, 1103);
+        line(v, [c00, c11], cCol, 0.72, 1103);
+        line(v, [c10, c01], cCol, 0.72, 1103);
+        const slabGeo = new THREE.BoxGeometry(Math.abs(rx)*qr*2 + Math.abs(fx)*0.5, qr*2, Math.abs(rz)*qr*2 + Math.abs(fz)*0.5);
+        visualObject(v, new THREE.Mesh(slabGeo, new THREE.MeshBasicMaterial({color:cCol, opacity:selContact?0.34:0.22})), contact, 1101);
+        const arrowLen = 6.8;
+        const tip = contact.clone().add(V([fx*arrowLen, 0, fz*arrowLen]));
+        const wingL = contact.clone().add(V([fx*(arrowLen-1.9)+rx*1.6, 0, fz*(arrowLen-1.9)+rz*1.6]));
+        const wingR = contact.clone().add(V([fx*(arrowLen-1.9)-rx*1.6, 0, fz*(arrowLen-1.9)-rz*1.6]));
+        line(v, [contact, tip], cCol, 0.98, 1104);
+        line(v, [tip, wingL], cCol, 0.98, 1104);
+        line(v, [tip, wingR], cCol, 0.98, 1104);
+        if (selPivot || selContact) {
+            handle(v, joint, 0x24e0bd, {key:'joint'}, true);
+            handle(v, contact, 0xff6b2e, {key:'contact'});
+            handle(v, end, 0xc594ff, {key:'reach', dir}, true);
+            axesAt(v, selPivot ? joint : contact, selPivot ? 'joint' : 'contact');
+        }
+    }
+    function drawKeyframeHandles(v, pose) {
+        const st = view(), s = v.s;
+        if (s.role !== 'door' || st.subKind !== 'keyframe') return;
+        const idx = st.kfIndex;
+        const frames = pose.frames;
+        if (idx < 0 || idx >= frames.length) return;
+        const kf = frames[idx];
+        const center = modelCenter(v);
+        if (s.motion === 'folding') {
+            const p = orientedPoint(v, s.pivot);
+            const direction = axisVector(pose.move);
+            const radial = center.clone().sub(p);
+            radial.addScaledVector(direction, -radial.dot(direction));
+            if (radial.length() < 0.001) radial.copy(unit(Math.abs(direction.x) > 0.5 ? 2 : 0));
+            radial.setLength(clamp(radial.length(), 10, 48));
+            const axisIdx = pose.move >> 1;
+            const sign = pose.move % 2 ? -1 : 1;
+            const curAngle = kf[4 + axisIdx] * sign;
+            const at = deg => p.clone().add(radial.clone().applyAxisAngle(direction, deg * Math.PI / 180));
+            const pts = Array.from({length:49}, (_, i) => at(curAngle * i / 48));
+            line(v, [p, pts[0]], gold, 0.5, 1104);
+            line(v, pts, gold, 0.95, 1104);
+            line(v, [p, pts[48]], gold, 0.75, 1104);
+            handle(v, pts[48], gold, {key:'kf_angle', kfIndex:idx, center:p, axis:direction, radial}, true);
+        } else {
+            const pts = frames.map(f => center.clone().addScaledVector(V(f.slice(1,4)), 16));
+            line(v, pts, gold, 0.9, 1104);
+            const pt = pts[idx];
+            handle(v, pt, gold, {key:'kf_pos', kfIndex:idx}, true);
+            axesAt(v, pt, 'kf_pos');
+        }
     }
     function drawVisual() {
-        const v=visual;
+        const v = visual;
         if (!v) return;
         clearOverlay(v);
-        strip.warning='';
-        strip.picking=false;
-        v.marker=null;
-        strip.measure='';
-        strip.values={...v.s};
-        strip.point=v.selected;
-        if (v.tool==='collision') showCollider(v);
-        else if (v.tool==='door' && v.s.role==='door') doorHandles(v);
-        else if (v.tool==='coupler' && v.s.role==='coupler') couplerHandles(v);
-        else if (v.tool==='surface') appearance(v);
-        updateVisualPose(v);
+        strip.warning = '';
+        strip.picking = false;
+        v.marker = null;
+        const st = view();
+        const pose = oriented(v.s, v.q);
+        if (st.showGrid) drawReferenceGrid(v);
+        drawColliders(v, pose, st.doorProgress);
+        drawFoldingHinge(v, pose);
+        drawCouplerGuides(v, pose);
+        drawKeyframeHandles(v, pose);
+        ensurePreviewModel(v);
         sizeHandles(v);
     }
     function updateVisualPose(v) {
         if (!v.preview) return;
-        const pose=oriented(v.s,v.q);
-        const frame=sampleDoor(pose.frames,v.tool==='door'?strip.progress:0);
-        const p=mul(pose.pivot,16);
-        v.preview.position.fromArray(add(v.g.origin,add(p,mul(frame.slice(1,4),16))));
-        v.preview.rotation.set(...frame.slice(4).map(deg=>deg*Math.PI/180),'ZYX');
-        v.model.position.fromArray(mul(p,-1));
-        v.model.rotation.y=-v.q*Math.PI/2;
+        const st = view();
+        const pose = oriented(v.s, v.q);
+        const frame = sampleDoor(pose.frames, v.s.role === 'door' ? st.doorProgress : 0);
+        const p = mul(pose.pivot, 16);
+        v.preview.position.fromArray(add(v.g.origin, add(p, mul(frame.slice(1,4), 16))));
+        v.preview.rotation.set(...frame.slice(4).map(deg => deg * Math.PI / 180), 'ZYX');
+        v.model.position.fromArray(mul(p, -1));
+        v.model.rotation.y = -v.q * Math.PI / 2;
     }
     function sizeHandles(v) {
         if (v.axes.root.visible) {
-            const length=68*worldPerPixel(v.axes.root.position);
+            const length = 68 * worldPerPixel(v.axes.root.position);
             for (const arrow of v.axes.arrows) arrow.scale.setScalar(length);
         }
-        for (const h of v.handles) h.obj.scale.setScalar(worldPerPixel(h.point)*(h.key==='face'?9:12));
+        for (const h of v.handles) h.obj.scale.setScalar(worldPerPixel(h.point) * (h.key === 'face' ? 9 : 12));
     }
-    function visualFrame(now=Date.now()) {
-        const v=visual;
+    function visualFrame(now = Date.now()) {
+        const v = visual;
         if (!v) return;
-        if (v.hidden) v.hidden.visible=false;
+        if (v.hidden) v.hidden.visible = false;
         sizeHandles(v);
-        if (v.tool!=='door' || !v.preview || !strip.playing) return;
-        const seconds=clamp((now-v.time)/1000,0,0.1);
-        v.time=now;
-        strip.progress=clamp(strip.progress+v.sign*seconds*20/v.s.ticks,0,1);
-        if (strip.progress===0 || strip.progress===1) v.sign*=-1;
+        const st = view();
+        if (v.s.role !== 'door' || !st.doorPlaying) return;
+        const seconds = clamp((now - v.time) / 1000, 0, 0.1);
+        v.time = now;
+        st.doorProgress = clamp(st.doorProgress + v.sign * seconds * 20 / v.s.ticks, 0, 1);
+        if (st.doorProgress === 0 || st.doorProgress === 1) v.sign *= -1;
+        strip.doorProgress = st.doorProgress;
         updateVisualPose(v);
+        // Keep door colliders moving synchronously during playback.
+        if (st.showColliders || st.subKind === 'collider') {
+            clearOverlay(v);
+            const pose = oriented(v.s, v.q);
+            if (st.showGrid) drawReferenceGrid(v);
+            drawColliders(v, pose, st.doorProgress);
+            drawFoldingHinge(v, pose);
+            drawCouplerGuides(v, pose);
+            sizeHandles(v);
+        }
     }
     function seekDoor(value) {
-        if (!visual) return;
-        strip.playing=false;
-        strip.progress=clamp(Number(value),0,1);
-        updateVisualPose(visual);
+        const st = view();
+        st.doorPlaying = false;
+        st.doorProgress = clamp(Number(value), 0, 1);
+        if (strip) { strip.doorPlaying = false; strip.doorProgress = st.doorProgress; }
+        if (visual) drawVisual();
     }
     function playDoor() {
-        if (!visual) return;
-        if (strip.progress===1) visual.sign=-1;
-        if (strip.progress===0) visual.sign=1;
-        visual.time=Date.now();
-        strip.playing=!strip.playing;
+        const st = view();
+        if (st.doorProgress >= 1) { if (visual) visual.sign = -1; }
+        if (st.doorProgress <= 0) { if (visual) visual.sign = 1; }
+        st.doorPlaying = !st.doorPlaying;
+        if (st.doorPlaying && st.subKind === 'keyframe') {
+            st.subKind = ''; st.kfIndex = -1;
+        }
+        if (visual) { visual.time = Date.now(); drawVisual(); }
+        if (strip) { strip.doorPlaying = st.doorPlaying; syncDock(); }
     }
-    function startVisual(tool) {
-        const g=activePart();
-        if (!g || isReused(g) || !strip || !Modes.edit || partPanel.inside_vue.inspector!=='part') return;
-        const s=read(g),q=yawOf(g);
-        const same=visual?.g===g && visual.tool===tool;
-        const playing=same && strip.playing, selected=same ? visual.selected : 'joint';
-        const sign=same ? visual.sign : 1;
-        if (!same) strip.progress=0;
+    function syncOverlay() {
+        const g = activePart();
+        if (!g || isReused(g) || !strip || !Modes.edit || view().mode !== 'edit') {
+            endVisual();
+            return;
+        }
+        const s = read(g), q = yawOf(g);
+        const same = visual?.g === g;
+        const sign = same ? visual.sign : 1;
+        if (same) {
+            if (!visualDrag) disposePreviewModel(visual);
+            visual.s = s;
+            visual.q = q;
+            visual.bounds = visualBounds(g);
+            drawVisual();
+            return;
+        }
         endVisual();
-        removeGizmo();
-        const root=new THREE.Group(),axes=newGizmo(),overlay=new THREE.Group();
-        axes.fill.visible=axes.edges.visible=false;
-        root.no_export=true;
+        const root = new THREE.Group(), axes = newGizmo(), overlay = new THREE.Group();
+        axes.fill.visible = axes.edges.visible = false;
+        root.no_export = true;
         Project.model_3d.add(root);
         root.add(overlay);
-        const v=visual={g,s,q,root,axes,overlay,tool,handles:[],selected,sign,time:Date.now(),bounds:visualBounds(g)};
-        strip.tool=tool;
-        if (tool==='surface' || (tool==='door' && s.role==='door')) {
-            v.model=previewModel(g);
-            v.preview=new THREE.Group();
-            v.preview.add(v.model);
-            v.root.add(v.preview);
-            v.hidden=g.mesh;
-            v.visible=v.hidden.visible;
-            v.preview.visible=v.visible!==false;
-            v.hidden.visible=false;
-            strip.playing=!!playing;
-        }
-        drawVisual();
-    }
-    function chooseVisual(tool) {
-        if (!activePart()) return;
-        if (partPanel.inside_vue.inspector!=='part') openInspector(activePart(),'part');
-        if (visual?.tool!==tool) startVisual(tool);
-    }
-    function setVisualValue(key,value) {
-        if (!visual) return;
-        const vm=partPanel.inside_vue;
-        vm.selectValue(key,value);
-    }
-    function updateSurface(key,n,finish=false) {
-        if (!visual || !Number.isFinite(n)) return;
-        if (finish) return setVisualValue(key,n);
-        visual.s={...visual.s,[key]:n};
-        strip.values={...visual.s};
-        appearance(visual);
-    }
-    function selectPoint(key) {
-        if (!visual) return;
-        visual.selected=key;
+        visual = {g, s, q, root, axes, overlay, handles:[], sign, time:Date.now(), bounds:visualBounds(g)};
         drawVisual();
     }
     function pickTool() {
-        const v=visual;
+        const v = visual;
         if (!v) return;
         if (strip.picking) { drawVisual(); return; }
-        if (v.tool==='door') seekDoor(0);
-        strip.picking=true;
-        strip.warning='';
-        v.pickMeshes=[];
+        if (view().subKind === 'hinge') seekDoor(0);
+        strip.picking = true;
+        strip.warning = '';
+        v.pickMeshes = [];
         function visit(n) {
-            if (n.visibility===false || n.export===false) return;
+            if (n.visibility === false || n.export === false) return;
             if (n instanceof Group) n.children.forEach(visit);
             else if ((n instanceof Cube || n instanceof Mesh) && n.mesh?.isMesh) v.pickMeshes.push(n.mesh);
         }
         visit(v.g);
-        v.marker=visualObject(v,new THREE.Mesh(new THREE.SphereGeometry(0.5,12,8),
-            new THREE.MeshBasicMaterial({color:0xffffff})),null,1150);
-        v.marker.visible=false;
+        v.marker = visualObject(v, new THREE.Mesh(new THREE.SphereGeometry(0.5, 12, 8),
+            new THREE.MeshBasicMaterial({color:0xffffff})), null, 1150);
+        v.marker.visible = false;
     }
-    function surfaceHit(v,preview,e) {
-        const ray=rayFor(preview,e);
-        const caster=new THREE.Raycaster(ray.origin,ray.direction);
-        caster.layers.mask=-1;
-        v.g.mesh.updateWorldMatrix(true,true);
-        const hit=caster.intersectObjects(v.pickMeshes,false)[0];
-        v.marker.visible=!!hit;
+    function surfaceHit(v, preview, e) {
+        const ray = rayFor(preview, e);
+        const caster = new THREE.Raycaster(ray.origin, ray.direction);
+        caster.layers.mask = -1;
+        v.g.mesh.updateWorldMatrix(true, true);
+        const hit = caster.intersectObjects(v.pickMeshes, false)[0];
+        if (v.marker) v.marker.visible = !!hit;
         if (!hit) return null;
-        const point=Project.model_3d.worldToLocal(hit.point.clone());
-        const step=e.shiftKey?0.01:e.ctrlKey?0.1:1/16;
-        const delta=localDelta(mul(sub(point.toArray(),v.g.origin),1/16),v.g,true);
-        if (v.s.half==='top') delta[1]+=1;
-        const local=delta.map(n=>clean(+(Math.round(n/step)*step).toFixed(6)));
-        v.marker.position.copy(v.tool==='collision'?point:orientedPoint(v,local));
-        v.marker.scale.setScalar(worldPerPixel(v.marker.position,preview)*11);
-        return {object:hit.object,local};
+        const point = Project.model_3d.worldToLocal(hit.point.clone());
+        const step = e.shiftKey ? 0.01 : e.ctrlKey ? 0.1 : 1/16;
+        const delta = localDelta(mul(sub(point.toArray(), v.g.origin), 1/16), v.g, true);
+        if (v.s.half === 'top') delta[1] += 1;
+        const local = delta.map(n => clean(+(Math.round(n / step) * step).toFixed(6)));
+        if (v.marker) {
+            v.marker.position.copy(view().subKind === 'collider' ? point : orientedPoint(v, local));
+            v.marker.scale.setScalar(worldPerPixel(v.marker.position, preview) * 11);
+        }
+        return {object:hit.object, local};
     }
-    function commitPick(preview,e) {
-        const v=visual,hit=surfaceHit(v,preview,e);
-        if (!hit) { strip.warning='请点当前零件的模型表面，或按 Esc 取消'; return; }
-        const vm=partPanel.inside_vue;
-        if (v.tool==='collision') {
-            // Transform individual vertices into the part frame before taking
-            // bounds. A rotated child cannot be fitted from its world AABB.
-            const matrix=v.g.mesh.matrixWorld.clone().invert().multiply(hit.object.matrixWorld);
-            const box=new THREE.Box3(),p=new THREE.Vector3();
-            const geo=hit.object.geometry,position=geo.attributes.position;
-            for (let i=0;i<(geo.index?.count ?? position.count);i++) {
-                const k=geo.index?geo.index.getX(i):i;
-                box.expandByPoint(p.fromBufferAttribute(position,k).applyMatrix4(matrix).multiplyScalar(1/16));
+    function commitPick(preview, e) {
+        const v = visual, hit = surfaceHit(v, preview, e);
+        if (!hit) { strip.warning = '请点当前零件的模型表面，或按 Esc 取消'; return; }
+        const st = view();
+        if (st.subKind === 'collider') {
+            const matrix = v.g.mesh.matrixWorld.clone().invert().multiply(hit.object.matrixWorld);
+            const box = new THREE.Box3(), p = new THREE.Vector3();
+            const geo = hit.object.geometry, position = geo.attributes.position;
+            for (let i = 0; i < (geo.index?.count ?? position.count); i++) {
+                const k = geo.index ? geo.index.getX(i) : i;
+                box.expandByPoint(p.fromBufferAttribute(position, k).applyMatrix4(matrix).multiplyScalar(1/16));
             }
             if (box.isEmpty()) return;
-            const raw=collisionBox({s:{...v.s,collision:'bounds'},q:0,min:box.min.toArray(),max:box.max.toArray()});
-            const local=v.s.half==='top'?transformBox(raw,([x,y,z])=>[x,1-y,z]):raw;
-            Object.assign(vm.form,{collision:'custom',low:local.slice(0,3),high:local.slice(3)});
-            applyInspector();
-        } else vm.commit(v.tool==='door'?'pivot':v.selected,hit.local);
-    }
-    function projectedHandle(preview,e) {
-        const v=visual;
-        if (!v) return null;
-        const rect=preview.canvas.getBoundingClientRect();
-        let handle=null,best=11;
-        for (const h of v.handles) {
-            const ndc=h.point.clone().project(preview.camera);
-            if (Math.abs(ndc.z)>1) continue;
-            const distance=Math.hypot(e.clientX-rect.left-(1+ndc.x)*rect.width/2,
-                e.clientY-rect.top-(1-ndc.y)*rect.height/2);
-            if (distance<best) { best=distance; handle=h; }
+            const raw = collisionBox({s:{...v.s, colliders:null, collision:'bounds'}, q:0, min:box.min.toArray(), max:box.max.toArray()});
+            const local = v.s.half === 'top' ? transformBox(raw, ([x,y,z]) => [x,1-y,z]) : raw;
+            updateCollider(v.g, st.subId, c => ({...c, low:local.slice(0,3), high:local.slice(3)}), '点选贴合碰撞箱');
+        } else if (st.subKind === 'hinge') {
+            syncRootSettings(v.g, '设置折页门轴', s => ({...s, pivot:hit.local}));
+        } else if (st.subKind === 'coupler_pivot') {
+            syncRootSettings(v.g, '设置车钩轴', s => ({...s, joint:hit.local}));
+        } else if (st.subKind === 'coupler_contact') {
+            syncRootSettings(v.g, '设置车钩接触面', s => ({...s, contact:hit.local}));
         }
-        if (handle) return handle;
+        strip.picking = false;
+        refreshParts();
+    }
+    function projectedHandle(preview, e) {
+        const v = visual;
+        if (!v) return null;
+        const rect = preview.canvas.getBoundingClientRect();
+        let found = null, best = 12;
+        for (const h of v.handles) {
+            const ndc = h.point.clone().project(preview.camera);
+            if (Math.abs(ndc.z) > 1) continue;
+            const distance = Math.hypot(e.clientX - rect.left - (1 + ndc.x) * rect.width / 2,
+                e.clientY - rect.top - (1 - ndc.y) * rect.height / 2);
+            if (distance < best) { best = distance; found = h; }
+        }
+        if (found) return found;
         if (v.axes.root.visible) {
-            const i=hitAxis(preview,e,v.axes);
-            if (i>=0) return {key:v.axisKey,point:v.axes.root.position.clone(),dir:unit(i)};
+            const i = hitAxis(preview, e, v.axes);
+            if (i >= 0) return {key:v.axisKey, point:v.axes.root.position.clone(), dir:unit(i)};
         }
         return null;
     }
-    function startVisualDrag(preview,e) {
-        const h=projectedHandle(preview,e);
+    function hasActiveSubGizmo() {
+        const k = view().subKind;
+        return ['collider','hinge','coupler_pivot','coupler_contact','keyframe'].includes(k);
+    }
+    function startVisualDrag(preview, e) {
+        if (!hasActiveSubGizmo()) return false;
+        const h = projectedHandle(preview, e);
         if (!h) return false;
         capture(e);
-        if (h.key==='progress') { seekDoor(0); return true; }
-        const v=visual;
-        if (['joint','contact'].includes(h.key)) selectPoint(h.key);
-        const ray=rayFor(preview,e), normal=ray.direction.clone();
-        if (h.key==='angle') normal.copy(h.axis);
-        else if (h.dir) normal.addScaledVector(h.dir,-normal.dot(h.dir));
-        if (normal.lengthSq()<1e-6 || Math.abs(normal.normalize().dot(ray.direction))<0.01) {
-            strip.warning='请稍微转动视角后再拖动';
+        const v = visual, st = view();
+        if (h.key === 'joint') selectSubItem(v.g, 'coupler_pivot');
+        else if (h.key === 'contact') selectSubItem(v.g, 'coupler_contact');
+        const ray = rayFor(preview, e), normal = ray.direction.clone();
+        if (h.key === 'kf_angle') normal.copy(h.axis);
+        else if (h.dir) normal.addScaledVector(h.dir, -normal.dot(h.dir));
+        if (normal.lengthSq() < 1e-6 || Math.abs(normal.normalize().dot(ray.direction)) < 0.01) {
+            strip.warning = '请稍微转动视角后再拖动';
             return true;
         }
-        const plane=new THREE.Plane().setFromNormalAndCoplanarPoint(normal,h.point);
-        const start=ray.intersectPlane(plane,new THREE.Vector3());
+        const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, h.point);
+        const start = ray.intersectPlane(plane, new THREE.Vector3());
         if (!start) return true;
-        const box=v.tool==='collision'?localCollider(v,v.s):null;
-        visualDrag={h,preview,plane,start,initial:v.s,box,id:e.pointerId,previous:strip.progress,changed:false};
-        strip.playing=false;
+        const initial = JSON.parse(JSON.stringify(v.s));
+        let box = null;
+        if (st.subKind === 'collider') {
+            const list = resolveColliderList(v, initial);
+            const target = list.find(c => c.id === st.subId) || list[0];
+            if (target) box = [...target.low, ...target.high];
+        }
+        visualDrag = {h, preview, plane, start, initial, box, id:e.pointerId, subKind:st.subKind, subId:st.subId, kfIndex:st.kfIndex, changed:false};
+        st.doorPlaying = false;
+        strip.doorPlaying = false;
         preview.canvas.setPointerCapture?.(e.pointerId);
         return true;
     }
-    // The same snap increments as ModelWorkbenchEditorState. All deltas are
-    // measured from pointerdown so repeated rounding cannot accumulate drift.
-    function dragValue(v,d,hit,e) {
-        const {h,initial,box}=d;
-        const snap=(n,step)=>clean(+(Math.round(n/step)*step).toFixed(7));
-        const step=e.shiftKey?0.01:e.ctrlKey?0.1:1/16;
-        const delta=hit.clone().sub(d.start);
-        const amount=h.dir ? snap(delta.dot(h.dir)/16,step) : 0;
-        const world=h.dir ? h.dir.clone().multiplyScalar(amount).toArray() : delta.toArray().map(n=>snap(n/16,step));
-        const local=localDelta(world,v.g,true);
-        if (h.key==='angle') {
-            const a=d.start.clone().sub(h.center), b=hit.clone().sub(h.center);
-            const angle=Math.atan2(a.clone().cross(b).dot(h.axis),a.dot(b))*180/Math.PI;
-            let next=initial.angle+angle;
-            next+=Math.round((v.s.angle-next)/360)*360;
-            return {...initial,angle:clamp(snap(next,e.shiftKey?1:e.ctrlKey?5:15),1,360)};
+    // Exact snap increments matching ModelWorkbenchEditorState (1/16, Ctrl 0.1, Shift 0.01; rot 15/5/1 deg).
+    function dragValue(v, d, hit, e) {
+        const {h, initial, box} = d;
+        const snap = (n, step) => clean(+(Math.round(n / step) * step).toFixed(7));
+        const step = e.shiftKey ? 0.01 : e.ctrlKey ? 0.1 : 1/16;
+        const delta = hit.clone().sub(d.start);
+        const amount = h.dir ? snap(delta.dot(h.dir) / 16, step) : 0;
+        const world = h.dir ? h.dir.clone().multiplyScalar(amount).toArray() : delta.toArray().map(n => snap(n / 16, step));
+        const local = localDelta(world, v.g, true);
+        if (h.key === 'kf_angle') {
+            const frames = activeKeyframes(initial).map(f => [...f]);
+            const kf = frames[d.kfIndex];
+            if (!kf) return initial;
+            const a = d.start.clone().sub(h.center), b = hit.clone().sub(h.center);
+            const deg = Math.atan2(a.clone().cross(b).dot(h.axis), a.dot(b)) * 180 / Math.PI;
+            const rotStep = e.shiftKey ? 1 : e.ctrlKey ? 5 : 15;
+            const dirIdx = ordinal(AXES, initial.direction);
+            const axisIdx = dirIdx >> 1;
+            const sign = dirIdx % 2 ? -1 : 1;
+            const cur = kf[4 + axisIdx] + sign * snap(deg, rotStep);
+            kf[4 + axisIdx] = clamp(clean(+cur.toFixed(4)), -720, 720);
+            return {...initial, keyframes:frames, angle:extractAngle(initial, frames)};
         }
-        if (h.key==='travel') {
-            const value=initial.travel+amount;
-            return {...initial,travel:clamp(+Math.abs(value).toFixed(6),0.01,16),
-                direction:value<0?reverseAxis(initial.direction):initial.direction};
+        if (h.key === 'kf_pos') {
+            const frames = activeKeyframes(initial).map(f => [...f]);
+            const kf = frames[d.kfIndex];
+            if (!kf) return initial;
+            for (let i = 0; i < 3; i++) kf[1 + i] = clamp(clean(+(kf[1 + i] + local[i]).toFixed(6)), -16, 16);
+            return {...initial, keyframes:frames, travel:extractTravel(initial, frames)};
         }
-        if (h.key==='reach') return {...initial,reach:clamp(+(initial.reach+amount).toFixed(6),0,4)};
-        if (h.key==='face' || h.key==='box') {
-            const low=box.slice(0,3),high=box.slice(3);
-            if (h.key==='box') {
-                for (let i=0;i<3;i++) {
-                    const n=clamp(local[i],-12-low[i],13-high[i]);
-                    low[i]+=n; high[i]+=n;
+        if (h.key === 'reach') return {...initial, reach:clamp(+(initial.reach + amount).toFixed(6), 0, 4)};
+        if (h.key === 'face' || h.key === 'box') {
+            if (!box) return initial;
+            const low = box.slice(0,3), high = box.slice(3);
+            if (h.key === 'box') {
+                for (let i = 0; i < 3; i++) {
+                    const n = clamp(local[i], -12 - low[i], 13 - high[i]);
+                    low[i] = clean(+(low[i] + n).toFixed(6));
+                    high[i] = clean(+(high[i] + n).toFixed(6));
                 }
             } else {
-                const normal=localDelta(h.dir.clone().multiplyScalar(h.sign).toArray(),v.g,true);
-                const i=normal.findIndex(x=>x!==0);
-                if (normal[i]<0) low[i]=clamp(low[i]+local[i],-12,high[i]-1/16);
-                else high[i]=clamp(high[i]+local[i],low[i]+1/16,13);
+                const normal = localDelta(h.dir.clone().multiplyScalar(h.sign).toArray(), v.g, true);
+                const i = normal.findIndex(x => x !== 0);
+                if (normal[i] < 0) low[i] = clean(+clamp(low[i] + local[i], -12, high[i] - 1/16).toFixed(6));
+                else high[i] = clean(+clamp(high[i] + local[i], low[i] + 1/16, 13).toFixed(6));
             }
-            if (world.every(n=>n===0)) return initial;
-            return {...initial,collision:'custom',low,high};
+            if (world.every(n => n === 0)) return initial;
+            const list = resolveColliderList(v, initial).map(c => ({...c, low:[...c.low], high:[...c.high]}));
+            const idx = d.subId.startsWith('legacy_') ? 0 : list.findIndex(c => c.id === d.subId);
+            if (idx >= 0) list[idx] = {...list[idx], low, high};
+            return {...initial, collision:'custom', colliders:list};
         }
-        return {...initial,[h.key]:add(initial[h.key],local).map(n=>clamp(+n.toFixed(7),-16,16))};
+        return {...initial, [h.key]:add(initial[h.key], local).map(n => clamp(clean(+n.toFixed(6)), -16, 16))};
     }
     function moveVisual(e) {
-        const d=visualDrag,v=visual;
-        if (!d || d.id!==e.pointerId) return;
+        const d = visualDrag, v = visual;
+        if (!d || d.id !== e.pointerId) return;
         capture(e);
-        const hit=rayFor(d.preview,e).intersectPlane(d.plane,new THREE.Vector3());
+        const hit = rayFor(d.preview, e).intersectPlane(d.plane, new THREE.Vector3());
         if (!hit) return;
-        const next=dragValue(v,d,hit,e);
-        if (JSON.stringify(next)===JSON.stringify(v.s)) return;
-        d.changed=JSON.stringify(next)!==JSON.stringify(d.initial);
-        if (d.h.key==='travel' || d.h.key==='angle') strip.progress=1;
-        v.s=next;
-        const vm=partPanel.inside_vue;
-        vm.form={...next,name:vm.form.name};
+        const next = dragValue(v, d, hit, e);
+        if (JSON.stringify(next) === JSON.stringify(v.s)) return;
+        d.changed = JSON.stringify(next) !== JSON.stringify(d.initial);
+        v.s = next;
         drawVisual();
+        syncDock(next);
     }
-    function finishVisual(e,cancel=false) {
-        const d=visualDrag;
+    function finishVisual(e, cancel = false) {
+        const d = visualDrag;
         if (!d || !visual) return;
         if (e) capture(e);
-        visualDrag=null;
+        visualDrag = null;
         if (d.preview.canvas.hasPointerCapture?.(d.id)) d.preview.canvas.releasePointerCapture(d.id);
+        const v = visual;
         if (cancel || !d.changed) {
-            strip.progress=d.previous;
-            visual.s=d.initial;
-            const vm=partPanel.inside_vue;
-            vm.form={...d.initial,name:vm.form.name};
+            v.s = d.initial;
             drawVisual();
-        } else applyInspector();
+            syncDock();
+            return;
+        }
+        const finalState = v.s;
+        try {
+            if (d.subKind === 'collider') {
+                const list = resolveColliderList(v, finalState);
+                const idx = d.subId.startsWith('legacy_') ? 0 : list.findIndex(c => c.id === d.subId);
+                if (idx >= 0) {
+                    const edited = list[idx];
+                    updateCollider(v.g, d.subId, c => ({...c, low:edited.low, high:edited.high}), '调整碰撞箱');
+                }
+            } else if (d.subKind === 'keyframe') {
+                const frames = activeKeyframes(finalState);
+                if (d.kfIndex >= 0 && d.kfIndex < frames.length) {
+                    updateDoorKeyframe(v.g, d.kfIndex, frames[d.kfIndex], '调整车门关键帧');
+                }
+            } else if (d.subKind === 'hinge') {
+                syncRootSettings(v.g, '移动折页门轴', s => ({...s, pivot:finalState.pivot}));
+            } else if (d.subKind === 'coupler_pivot' || d.subKind === 'coupler_contact') {
+                syncRootSettings(v.g, '调整车钩控制点', s => ({...s, joint:finalState.joint, contact:finalState.contact, reach:finalState.reach}));
+            }
+        } catch (err) {
+            strip.warning = err.message;
+        }
+        refreshParts();
     }
     function hoverVisual(e) {
-        const v=visual,p=previewAt(e);
+        const v = visual, p = previewAt(e);
         if (!v || e.buttons) return;
-        if (p && strip.picking) surfaceHit(v,p,e);
-        const h=p && (strip.picking || projectedHandle(p,e));
-        if (v.hoverCanvas && (!h || v.hoverCanvas!==p.canvas)) {
-            v.hoverCanvas.style.cursor=v.oldCursor;
-            v.hoverCanvas=null;
+        if (p && strip.picking) surfaceHit(v, p, e);
+        const h = p && (strip.picking || (hasActiveSubGizmo() && projectedHandle(p, e)));
+        if (v.hoverCanvas && (!h || v.hoverCanvas !== p.canvas)) {
+            v.hoverCanvas.style.cursor = v.oldCursor;
+            v.hoverCanvas = null;
         }
         if (!h || v.hoverCanvas) return;
-        v.hoverCanvas=p.canvas;
-        v.oldCursor=p.canvas.style.cursor;
-        p.canvas.style.cursor=strip.picking?'crosshair':'grab';
+        v.hoverCanvas = p.canvas;
+        v.oldCursor = p.canvas.style.cursor;
+        p.canvas.style.cursor = strip.picking ? 'crosshair' : 'grab';
     }
 
     // The viewport strip and gizmos are helpers only. Drags do not change
@@ -2760,15 +3762,22 @@
             for (const m of [].concat(replacement)) m.dispose();
         }
     }
-    function dimOthers(group) {
+    function dimOthers(group, opacity = 0.25) {
+        if (opacity >= 0.999) { restoreMaterials(); return; }
+        if (faded.length) {
+            for (const {replacement} of faded) {
+                for (const m of [].concat(replacement)) { m.opacity = opacity; m.needsUpdate = true; }
+            }
+            return;
+        }
         for (const other of parts()) {
             if (other === group) continue;
             walk(other, node => {
                 if (node instanceof Group || !node.mesh?.material) return;
                 const mesh = node.mesh, original = mesh.material;
                 const make = m => new THREE.MeshBasicMaterial({
-                    color:0xb0c7d0, map:m?.map || m?.uniforms?.map?.value || null,
-                    transparent:true, opacity:0.23, depthWrite:false, side:THREE.DoubleSide
+                    color:0xb8ccd6, map:m?.map || m?.uniforms?.map?.value || null,
+                    transparent:true, opacity, depthWrite:false, side:THREE.DoubleSide
                 });
                 const replacement = Array.isArray(original) ? original.map(make) : make(original);
                 faded.push({mesh,original,replacement});
@@ -2782,7 +3791,7 @@
         const box = new THREE.BoxGeometry(16,16,16);
         const fill = new THREE.Mesh(box,new THREE.MeshBasicMaterial({transparent:true,opacity:0.14}));
         const edges = new THREE.LineSegments(new THREE.EdgesGeometry(box),new THREE.LineBasicMaterial());
-        const arrows = [0xf75b68,0x75d86b,0x4b9aff].map((color,i) => {
+        const arrows = [0xe84545,0x47c45a,0x3e90ff].map((color,i) => {
             const dir = new THREE.Vector3().setComponent(i,1);
             return new THREE.ArrowHelper(dir,new THREE.Vector3(),1,color,0.2,0.09);
         });
@@ -2830,6 +3839,7 @@
         function copy(el,parent) {
             if (!el.mesh || !el.visibility) return;
             const node = el instanceof Group ? new THREE.Group() : new THREE.Mesh(el.mesh.geometry,el.mesh.material);
+            node.userData.sourceEl = el;
             node.raycast = () => {};
             node.position.copy(el.mesh.position);
             node.quaternion.copy(el.mesh.quaternion);
@@ -2876,26 +3886,126 @@
         restoreMaterials();
         if (strip) strip.visible = false;
     }
+    function syncDock(liveSettings = null) {
+        if (!strip) return;
+        const g = activePart();
+        if (!g || !Modes.edit) { strip.dockContext = ''; return; }
+        const st = view();
+        const reused = isReused(g);
+        const s = liveSettings || read(g);
+        strip.dockCollapsed = st.dockCollapsed;
+        strip.dockWidth = st.dockWidth;
+        strip.dockError = '';
+        strip.activeName = reused ? g.name : labelOf(g);
+        strip.activeRootName = labelOf(rootOf(g));
+        strip.reusedCount = Math.max(0, family(g).length - 1);
+        strip.partSettings = JSON.parse(JSON.stringify(s));
+        strip.anchorXyz = cellOf(g);
+        strip.instancePose = {xyz:cellOf(g), facing:FACINGS[yawOf(g)], half:s.half, open:!!s.open};
+        strip.couplerPresetLabel = couplerLabel(s.profile);
+        strip.couplerFacing = FACINGS[inferCouplerFacing(s.joint, s.contact, 0)];
+        strip.keyframes = s.role === 'door' ? activeKeyframes(s).map(f => [...f]) : [];
+        strip.doorProgress = st.doorProgress;
+        strip.doorPlaying = st.doorPlaying;
+        strip.kfIndex = st.kfIndex;
+        if (reused) {
+            strip.dockContext = 'reused';
+            strip.dockTitle = '复用实例 · ' + g.name;
+            strip.dockTitleClass = '';
+            return;
+        }
+        if (st.subKind === 'collider') {
+            const list = visual ? resolveColliderList(visual, s) : displayColliders(g, s);
+            const cb = list.find(c => c.id === st.subId) || list[0];
+            if (cb) {
+                const center = [
+                    clean(+((cb.low[0] + cb.high[0]) / 2 - 0.5).toFixed(5)),
+                    clean(+((cb.low[1] + cb.high[1]) / 2).toFixed(5)),
+                    clean(+((cb.low[2] + cb.high[2]) / 2 - 0.5).toFixed(5))
+                ];
+                const size = [
+                    clean(+(cb.high[0] - cb.low[0]).toFixed(5)),
+                    clean(+(cb.high[1] - cb.low[1]).toFixed(5)),
+                    clean(+(cb.high[2] - cb.low[2]).toFixed(5))
+                ];
+                strip.dockContext = 'collider';
+                strip.dockTitle = s.role === 'door' ? ('车门碰撞·交互箱 · ' + cb.name) : ('碰撞箱 · ' + cb.name);
+                strip.dockTitleClass = s.role === 'door' ? 'hx-t-door' : 'hx-t-box';
+                strip.activeCollider = {id:cb.id, name:cb.name, enabled:cb.enabled !== false, center, size};
+                return;
+            }
+        }
+        if (st.subKind === 'hinge') {
+            strip.dockContext = 'hinge';
+            strip.dockTitle = '折页门轴 · ' + labelOf(g);
+            strip.dockTitleClass = 'hx-t-door';
+            return;
+        }
+        if (st.subKind === 'coupler_pivot' || st.subKind === 'coupler_contact') {
+            strip.dockContext = st.subKind;
+            strip.dockTitle = (st.subKind === 'coupler_pivot' ? '车钩轴 · ' : '车钩接触面 · ') + labelOf(g);
+            strip.dockTitleClass = st.subKind === 'coupler_pivot' ? 'hx-t-pivot' : 'hx-t-door';
+            return;
+        }
+        if (st.subKind === 'keyframe' && st.kfIndex >= 0 && st.kfIndex < strip.keyframes.length) {
+            const kf = strip.keyframes[st.kfIndex];
+            const pct = Math.round(kf[0] * 100);
+            const tag = st.kfIndex === 0 ? '车门起始帧' : st.kfIndex === strip.keyframes.length - 1 ? '车门结束帧' : '车门中间帧';
+            strip.dockContext = 'keyframe';
+            strip.dockTitle = tag + ' · ' + pct + '%';
+            strip.dockTitleClass = 'hx-t-door';
+            strip.activeKeyframe = [...kf];
+            return;
+        }
+        if (st.subKind === 'child') {
+            const node = findNodeById(st.subId);
+            if (node && node !== g && topLevel(node) === g) {
+                const eff = effectiveSurface(node, g, s);
+                const own = readSurface(node);
+                strip.dockContext = 'child';
+                strip.dockTitle = '子部件 · ' + (node.name || '模型');
+                strip.dockTitleClass = '';
+                strip.childSurface = {
+                    id:node.uuid, name:node.name || '模型',
+                    layer:eff.layer, opacity:eff.opacity, lamp:eff.lamp, intensity:eff.intensity,
+                    hasOverride:!!own
+                };
+                return;
+            }
+        }
+        strip.dockContext = 'root';
+        strip.dockTitle = '根零件 · ' + labelOf(g);
+        strip.dockTitleClass = '';
+    }
     function refreshViewport() {
-        restoreMaterials();
         const g = activePart();
         if (!strip) return;
         if (!g || !Modes.edit) return clearViewport();
+        const st = view();
         const reused = isReused(g);
         strip.visible = true;
         strip.reused = reused;
         strip.rootId = rootOf(g).uuid;
-        strip.mode = reused ? 'assembly' : view().mode;
-        strip.dim = view().dim;
+        strip.mode = reused ? 'assembly' : st.mode;
+        strip.unselectedOpacity = st.unselectedOpacity;
+        strip.showGrid = st.showGrid;
+        strip.showColliders = st.showColliders;
+        strip.showAnchors = showAnchors;
+        strip.previewSurface = st.previewSurface;
         strip.count = family(g).length;
         strip.canRotate = metaOf(g).allowRotate !== false;
         strip.canFlip = metaOf(g).allowFlip !== false;
+        restoreMaterials();
+        if (st.unselectedOpacity < 0.999) dimOthers(g, st.unselectedOpacity);
         if (strip.mode === 'edit') {
             removeGizmo();
-            if (view().dim) dimOthers(g);
+            syncOverlay();
+            syncDock();
             return;
         }
+        endVisual();
         drawPose();
+        syncDock();
     }
     function drawPose() {
         if (!strip) return;
@@ -2921,10 +4031,10 @@
         if (mode !== 'edit') {
             cellOf(g);
             yawOf(g);
+            clearSubSelection();
             unselectAllElements();
             updateSelection();
         }
-        closeInspector();
         cancelDraft();
         view().mode = mode;
         refreshParts();
@@ -2986,15 +4096,18 @@
         if (outlinerDrag && e.key==='Escape') { clearOutlinerDrag(); return; }
         if (!inWorkspace() || !Modes.edit || !activePart() || e.altKey || e.isComposing) return;
         if (document.querySelector('dialog[open], .contextMenu') || e.target.closest?.('[contenteditable=true]')) return;
-        if (e.target.closest?.('.hx-num input,.hx-moving')) return;
+        if (e.target.closest?.('.hx-num input,.hx-moving,.hx-rename-in')) return;
         if (visualDrag && (e.key==='Escape' || ((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='z'))) {
             finishVisual(e,true); return;
         }
         if (visual && e.key==='Escape' && !e.target.closest?.('input[type=text]')) {
-            capture(e);
-            if (strip.picking) drawVisual();
-            else closeInspector();
-            return;
+            if (strip.picking) { capture(e); drawVisual(); return; }
+            if (hasActiveSubGizmo()) {
+                capture(e);
+                clearSubSelection();
+                refreshParts();
+                return;
+            }
         }
         const inStrip = strip?.$el.contains(e.target);
         if (!inStrip && e.target.closest?.('input,textarea,select')) return;
@@ -3007,7 +4120,7 @@
         if (e.key==='Enter' && draft) {
             capture(e); confirmDraft(); return;
         }
-        if (inStrip || partPanel.inside_vue.inspector) return;
+        if (inStrip) return;
         const insidePanel = partPanel.node.contains(e.target) || (typeof Prop!=='undefined' && Prop.active_panel==='hexie_parts');
         if (!insidePanel && (view().mode!=='assembly' || !e.target.closest?.('#preview') &&
             typeof Prop!=='undefined' && !['preview','hexie_parts'].includes(Prop.active_panel))) return;
@@ -3094,26 +4207,34 @@
     function rectContains(rect, x, y) {
         return rect && rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
     }
-    function hitDropTarget(e, count) {
+    function hitDropTarget(e, count, isCollider = false) {
         const vm = partPanel?.inside_vue;
-        if (!vm || leftTab !== 'hexie' || vm.inspector || !Modes.edit || !vm.$el) return null;
+        if (!vm || leftTab !== 'hexie' || !Modes.edit || !vm.$el) return null;
         const x = e.clientX, y = e.clientY;
         if (!rectContains(vm.$el.getBoundingClientRect(),x,y)) return null;
         for (const rowEl of vm.$el.querySelectorAll?.('.hx-root-row[data-part-id]') || []) {
             if (rectContains(rowEl.getBoundingClientRect(),x,y)) {
                 const id = rowEl.getAttribute('data-part-id');
+                if (isCollider && outlinerDrag?.collider?.rootId === id) return null;
                 const g = parts().find(m => m.uuid === id && !isReused(m));
-                if (g) return {kind:'root',id,name:labelOf(g),count};
+                if (g) return {kind:'root',id,name:labelOf(g),count,collider:isCollider};
             }
         }
+        if (isCollider) return null;
         const reusedPane = vm.$el.querySelector?.('.hx-reused-pane');
         if (reusedPane && rectContains(reusedPane.getBoundingClientRect(),x,y)) return {kind:'deny',count};
         const rootPane = vm.$el.querySelector?.('.hx-root-pane');
         if (rootPane && rectContains(rootPane.getBoundingClientRect(),x,y)) return {kind:'new-root',count};
         return null;
     }
-    function handleOutlinerDrop(nodes, target) {
-        if (!target || !nodes.length) return;
+    function handleOutlinerDrop(dragInfo, target) {
+        if (!target) return;
+        if (dragInfo.collider) {
+            if (target.kind === 'root') moveColliderToRoot(dragInfo.collider.rootId, dragInfo.collider.boxId, target.id);
+            return;
+        }
+        const nodes = dragInfo.nodes;
+        if (!nodes?.length) return;
         if (target.kind === 'deny') {
             Blockbench.showQuickMessage('复用零件不可修改，请将模型拖入下栏的注册根零件',4000);
             return;
@@ -3139,14 +4260,8 @@
         if (!preview) return;
         if (visual) {
             if (strip.picking) { capture(e); commitPick(preview,e); return; }
-            if (!startVisualDrag(preview,e)) {
-                const target=hitPart(preview,e);
-                if (target) capture(e);
-                if (target && target!==visual.g) {
-                    focusPart(target);
-                    if (!isReused(target)) openInspector(target,'part');
-                }
-            }
+            if (startVisualDrag(preview,e)) return;
+            // In edit mode without an active sub-gizmo, let Blockbench native modeling handle viewport clicks untouched.
             return;
         }
         if (draft?.following) {
@@ -3176,9 +4291,11 @@
             if (!outlinerDrag.active) {
                 if (Math.hypot(e.clientX-outlinerDrag.x,e.clientY-outlinerDrag.y) < 6) return;
                 outlinerDrag.active = true;
-                outlinerDrag.nodes = resolveDraggedNodes(outlinerDrag.startNode);
+                if (!outlinerDrag.collider) outlinerDrag.nodes = resolveDraggedNodes(outlinerDrag.startNode);
             }
-            const target = outlinerDrag.nodes.length ? hitDropTarget(e,outlinerDrag.nodes.length) : null;
+            const target = outlinerDrag.collider
+                ? hitDropTarget(e, 1, true)
+                : (outlinerDrag.nodes.length ? hitDropTarget(e, outlinerDrag.nodes.length, false) : null);
             outlinerDrag.target = target;
             if (partPanel?.inside_vue) partPanel.inside_vue.dropTarget = target;
             return;
@@ -3208,9 +4325,8 @@
         if (outlinerDrag && outlinerDrag.id===e.pointerId) {
             const pending = outlinerDrag;
             clearOutlinerDrag();
-            if (e.type!=='pointercancel' && pending.active && pending.target && pending.nodes.length) {
-                const {nodes,target} = pending;
-                setTimeout(guarded(()=>handleOutlinerDrop(nodes,target)),0);
+            if (e.type!=='pointercancel' && pending.active && pending.target && (pending.collider || pending.nodes.length)) {
+                setTimeout(guarded(()=>handleOutlinerDrop(pending, pending.target)),0);
             }
             return;
         }
@@ -3221,9 +4337,11 @@
         if (!outlinerDrag) return;
         if (!outlinerDrag.active) {
             outlinerDrag.active = true;
-            outlinerDrag.nodes = resolveDraggedNodes(outlinerDrag.startNode);
+            if (!outlinerDrag.collider) outlinerDrag.nodes = resolveDraggedNodes(outlinerDrag.startNode);
         }
-        const target = outlinerDrag.nodes.length ? hitDropTarget(e,outlinerDrag.nodes.length) : null;
+        const target = outlinerDrag.collider
+            ? hitDropTarget(e, 1, true)
+            : (outlinerDrag.nodes.length ? hitDropTarget(e, outlinerDrag.nodes.length, false) : null);
         outlinerDrag.target = target;
         if (partPanel?.inside_vue) partPanel.inside_vue.dropTarget = target;
         if (target) e.preventDefault();
@@ -3231,9 +4349,9 @@
     function dropOutliner(e) {
         if (!outlinerDrag?.target) return;
         e.preventDefault();
-        const {nodes,target} = outlinerDrag;
+        const pending = outlinerDrag;
         clearOutlinerDrag();
-        handleOutlinerDrop(nodes,target);
+        handleOutlinerDrop(pending, pending.target);
     }
     const listeners = {pointerdown:guarded(pointerDown),pointermove:guarded(pointerMove),pointerup:pointerUp,
         pointercancel:pointerUp,dragover:guarded(dragOver),drop:guarded(dropOutliner),dragend:clearOutlinerDrag,
@@ -3242,54 +4360,311 @@
         if (typeof document === 'undefined') return;
         strip = new Vue({
             components:{'hx-number':numberControl},
-            data:{visible:false,reused:false,rootId:'',mode:'edit',xyz:[0,0,0],error:'',pending:'',count:0,dim:false,canRotate:true,canFlip:true,
-                tool:'',picking:false,playing:false,progress:0,measure:'',warning:'',point:'joint',values:{},
-                directions:AXES,boxes:{none:'无碰撞',cell:'基准格',bounds:'贴合模型',custom:'自定义'},
-                doors:{sliding:'平移门',plug:'塞拉门',folding:'折叠门'},
-                layers:{auto:'自动',opaque:'不透明',cutout:'镂空',glass:'玻璃'},
-                lamps:{off:'灯光关闭',always:'常亮',headlight:'头灯',taillight:'尾灯'},
-                tools:[{id:'collision',name:'碰撞',icon:'view_in_ar'},{id:'door',name:'车门',icon:'meeting_room'},
-                    {id:'coupler',name:'车钩',icon:'link'},{id:'surface',name:'外观',icon:'opacity'}]
+            data:{
+                visible:false, reused:false, rootId:'', mode:'edit', xyz:[0,0,0], error:'', pending:'',
+                count:0, canRotate:true, canFlip:true,
+                unselectedOpacity:1, showGrid:false, showColliders:true, showAnchors:false, previewSurface:false,
+                // Right-docked viewport context inspector
+                dockCollapsed:false, dockWidth:256, dockResizing:null, dockContext:'', dockTitle:'', dockTitleClass:'', dockError:'',
+                activeName:'', activeRootName:'', reusedCount:0,
+                partSettings:{...defaults}, anchorXyz:[0,0,0], instancePose:{xyz:[0,0,0],facing:'north',half:'bottom',open:false},
+                activeCollider:null, activeKeyframe:null, childSurface:null,
+                keyframes:[], kfIndex:-1, doorProgress:0, doorPlaying:false,
+                couplerPresetLabel:'詹氏/通用', couplerFacing:'north', editingCouplerId:false, couplerIdDraft:'',
+                picking:false, warning:'',
+                axes, directions:AXES, facings:FACINGS, facingLabels:FACING_LABELS,
+                roles:[{id:'static',label:'固定'},{id:'door',label:'车门'},{id:'coupler',label:'车钩'}],
+                motions:[{id:'plug',label:'塞拉门'},{id:'sliding',label:'滑动门'},{id:'folding',label:'折页门'}],
+                layers:[{id:'auto',label:'默认'},{id:'opaque',label:'不透明'},{id:'cutout',label:'透明'},{id:'glass',label:'玻璃'}],
+                lamps:[{id:'off',label:'关'},{id:'always',label:'常亮'},{id:'headlight',label:'前灯'},{id:'taillight',label:'尾灯'}]
             },
             computed:{
-                hint() {
-                    if (this.picking) return this.tool==='collision' ? '点当前件中的立方体或网格以贴合它 · Esc 取消' :
-                        '点击模型表面定位'+(this.tool==='door'?'门轴':this.point==='joint'?'支点':'接触点')+' · Shift 精调 · Esc 取消';
-                    if (this.tool==='collision') return (this.values.collision==='none'?'灰框为参考 · ':'')+'拖面心方块改尺寸，拖中心移动 · 松开转为自定义';
-                    if (this.tool==='surface') return '玻璃和亮度为预览 · 灯光开关由游戏控制';
-                    if (this.values.role!==this.tool) return '切换零件特性后可直接在模型上调整';
-                    if (this.tool==='coupler') return '金色支点 · 青色接触点 · 拖紫色端点调整伸长';
-                    return this.values.motion==='folding'?'拖青色门轴定位，拖金色圆弧端点改角度':'拖金色端点改行程，越过起点可反向';
+                intermediateFrames() {
+                    if (this.keyframes.length <= 2) return [];
+                    return this.keyframes.slice(1, -1).map((f, idx) => ({index: idx + 1, pct: Math.round(f[0] * 100)}));
+                },
+                pickHint() {
+                    if (!this.picking) return '';
+                    return this.dockContext === 'collider'
+                        ? '请点当前根零件中的一个模型以贴合碰撞箱 · Esc 取消'
+                        : '请点击模型表面定位控制点 · Shift 精调 · Esc 取消';
                 }
             },
             methods:{
-                set:guarded(setMode),cancel:discard,commit:guarded(confirmDraft),reset:guarded(resetAnchor),
-                properties:guarded(()=>openInspector(activePart())),exit:closeInspector,
+                set:guarded(setMode), cancel:discard, commit:guarded(confirmDraft), reset:guarded(resetAnchor),
                 editRoot:guarded(()=>editRootPart(strip.rootId)),
-                choose:guarded(chooseVisual),change:guarded(setVisualValue),choosePoint:selectPoint,
-                seek:seekDoor,play:playDoor,surface:guarded(updateSurface),pick:guarded(pickTool),
-                reverse:guarded(()=>setVisualValue('direction',reverseAxis(visual.s.direction))),
-                toggle() { view().dim=!view().dim; refreshParts(); },
                 turn:guarded(rotateOrFlip),
-                update:guarded(function(i,value) {
+                update:guarded(function(i, value) {
                     if (Number.isInteger(value)) {
-                        const xyz = [...strip.xyz]; xyz[i]=value; stage(xyz,{following:false});
+                        const xyz = [...strip.xyz]; xyz[i] = value; stage(xyz, {following:false});
                     }
-                })
+                }),
+                setUnselectedOpacity(val) {
+                    const op = clamp(+val, 0, 1);
+                    view().unselectedOpacity = op;
+                    this.unselectedOpacity = op;
+                    const g = activePart();
+                    if (g) dimOthers(g, op);
+                },
+                toggleGrid() { view().showGrid = !view().showGrid; refreshViewport(); },
+                toggleColliders() { view().showColliders = !view().showColliders; refreshViewport(); },
+                toggleSurfacePreview() { view().previewSurface = !view().previewSurface; refreshViewport(); },
+                toggleAnchors() {
+                    showAnchors = !showAnchors;
+                    this.showAnchors = showAnchors;
+                    refreshAnchors();
+                },
+                toggleDock() {
+                    view().dockCollapsed = !view().dockCollapsed;
+                    this.dockCollapsed = view().dockCollapsed;
+                },
+                startDockResize(e) {
+                    if (e.button !== 0) return;
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    this.dockResizing = {id:e.pointerId, startX:e.clientX, startW:this.dockWidth};
+                },
+                moveDockResize(e) {
+                    if (!this.dockResizing || this.dockResizing.id !== e.pointerId) return;
+                    const next = clamp(Math.round(this.dockResizing.startW + (this.dockResizing.startX - e.clientX)), 212, 380);
+                    this.dockWidth = next;
+                    view().dockWidth = next;
+                },
+                endDockResize(e) {
+                    if (!this.dockResizing || this.dockResizing.id !== e.pointerId) return;
+                    this.dockResizing = null;
+                },
+                exitSub() {
+                    this.picking = false;
+                    clearSubSelection();
+                    refreshParts();
+                },
+                axisClass(dir, activeDir, parallelTo = null) {
+                    if (dir === activeDir) return dir[1] === 'x' ? 'hx-axis-x' : dir[1] === 'y' ? 'hx-axis-y' : 'hx-axis-z';
+                    if (parallelTo && dir[1] === parallelTo[1]) return 'hx-dimmed';
+                    return '';
+                },
+                // Root part mutations
+                setRole:guarded(role => { const g = activePart(); if (g) setPartRole(g, role); }),
+                setMotion:guarded(motion => { const g = activePart(); if (g) setDoorPresetProp(g, {motion}); }),
+                setDirection:guarded(direction => { const g = activePart(); if (g) setDoorPresetProp(g, {direction}); }),
+                setOutward:guarded(outward => { const g = activePart(); if (g) setDoorPresetProp(g, {outward}); }),
+                setTicks:guarded(ticks => {
+                    const g = activePart();
+                    if (g) syncRootSettings(g, '修改开门时长', s => ({...s, ticks}));
+                    refreshParts();
+                }),
+                seek:seekDoor, play:playDoor,
+                editHinge:guarded(() => { const g = activePart(); if (g) selectSubItem(g, 'hinge'); }),
+                editKf:guarded(idx => { const g = activePart(); if (g) selectSubItem(g, 'keyframe', '', idx); }),
+                addKf:guarded(() => { const g = activePart(); if (g) addDoorKeyframeToRoot(g); }),
+                delKf:guarded(function() {
+                    const g = activePart();
+                    if (g) deleteDoorKeyframeFromRoot(g, this.kfIndex);
+                }),
+                // Coupler mutations
+                cycleCoupler:guarded(() => {
+                    const g = activePart();
+                    if (!g) return;
+                    const next = nextCouplerId(read(g).profile);
+                    syncRootSettings(g, '切换车钩类型', s => ({...s, profile:next}));
+                    refreshParts();
+                }),
+                startCustomCoupler() {
+                    this.editingCouplerId = true;
+                    this.couplerIdDraft = this.partSettings.profile || 'hexie:knuckle';
+                    this.$nextTick(() => this.$el.querySelector('.hx-coupler-in')?.select());
+                },
+                commitCustomCoupler:guarded(function() {
+                    this.editingCouplerId = false;
+                    const g = activePart();
+                    const id = this.couplerIdDraft.trim().toLowerCase();
+                    if (!g || !id) return;
+                    syncRootSettings(g, '设置自定义车钩型号', s => ({...s, profile:id}));
+                    refreshParts();
+                }),
+                setCouplerFacing:guarded(f => {
+                    const g = activePart();
+                    if (!g) return;
+                    const idx = ordinal(FACINGS, f);
+                    syncRootSettings(g, '调整车钩朝向', s => alignCouplerFacing(s, idx));
+                    refreshParts();
+                }),
+                editCouplerHandle:guarded(kind => { const g = activePart(); if (g) selectSubItem(g, kind); }),
+                setReach:guarded(reach => {
+                    const g = activePart();
+                    if (g) syncRootSettings(g, '调整车钩最大伸长', s => ({...s, reach}));
+                    refreshParts();
+                }),
+                // Root surface & lamp
+                setRootLayer:guarded(layer => {
+                    const g = activePart();
+                    if (!g) return;
+                    if (layer === 'glass') view().previewSurface = true;
+                    syncRootSettings(g, '修改零件材质层', s => ({...s, layer}));
+                    refreshParts();
+                }),
+                previewRootSurface(key, val) {
+                    if (!visual || !Number.isFinite(val)) return;
+                    view().previewSurface = true;
+                    this.previewSurface = true;
+                    this.partSettings[key] = val;
+                    visual.s = {...visual.s, [key]:val};
+                    ensurePreviewModel(visual);
+                },
+                commitRootSurface:guarded(function(key, val) {
+                    const g = activePart();
+                    if (!g) return;
+                    syncRootSettings(g, key === 'opacity' ? '调整玻璃透明度' : '调整车灯亮度', s => ({...s, [key]:val}));
+                    refreshParts();
+                }),
+                setRootLamp:guarded(lamp => {
+                    const g = activePart();
+                    if (!g) return;
+                    if (lamp !== 'off') view().previewSurface = true;
+                    syncRootSettings(g, '修改零件车灯', s => ({...s, lamp}));
+                    refreshParts();
+                }),
+                togglePerm:guarded(key => {
+                    const g = activePart();
+                    if (!g) return;
+                    syncRootSettings(g, '修改放置权限', s => ({...s, [key]:!s[key]}));
+                    refreshParts();
+                }),
+                nudgeAnchor:guarded(function(axisIdx, delta) {
+                    const g = activePart();
+                    if (!g) return;
+                    const next = [...this.anchorXyz];
+                    next[axisIdx] += delta;
+                    setAnchor(g, next);
+                }),
+                commitAnchorAxis:guarded(function(axisIdx, val) {
+                    const g = activePart();
+                    if (!g || !Number.isInteger(val)) return;
+                    const next = [...this.anchorXyz];
+                    next[axisIdx] = val;
+                    setAnchor(g, next);
+                }),
+                // Child surface mutations
+                setChildLayer:guarded(function(layer) {
+                    const g = activePart(), node = findNodeById(this.childSurface?.id);
+                    if (!g || !node) return;
+                    view().previewSurface = true;
+                    const cur = readSurface(node) || {};
+                    setChildSurface(g, node, {...cur, layer, ...(layer === 'glass' ? {opacity:this.childSurface.opacity} : {})});
+                }),
+                setChildLamp:guarded(function(lamp) {
+                    const g = activePart(), node = findNodeById(this.childSurface?.id);
+                    if (!g || !node) return;
+                    if (lamp !== 'off') view().previewSurface = true;
+                    const cur = readSurface(node) || {};
+                    setChildSurface(g, node, {...cur, lamp, ...(lamp !== 'off' ? {intensity:this.childSurface.intensity} : {})});
+                }),
+                commitChildNumber:guarded(function(key, val) {
+                    const g = activePart(), node = findNodeById(this.childSurface?.id);
+                    if (!g || !node) return;
+                    const cur = readSurface(node) || {};
+                    setChildSurface(g, node, {...cur, [key]:val});
+                }),
+                resetChildSurface:guarded(function() {
+                    const g = activePart(), node = findNodeById(this.childSurface?.id);
+                    if (g && node) setChildSurface(g, node, null, true);
+                }),
+                fitChildBox:guarded(() => {
+                    const g = activePart();
+                    if (g) fitColliderFromSelection(g);
+                }),
+                // Collider mutations
+                commitColliderAxis:guarded(function(kind, axisIdx, val) {
+                    const g = activePart(), cb = this.activeCollider;
+                    if (!g || !cb) return;
+                    const center = [...cb.center], size = [...cb.size];
+                    if (kind === 'center') center[axisIdx] = val;
+                    else size[axisIdx] = Math.max(1/16, val);
+                    const ox = [0.5, 0, 0.5];
+                    const low = [0,1,2].map(i => clean(+(center[i] + ox[i] - size[i]/2).toFixed(6)));
+                    const high = [0,1,2].map(i => clean(+(center[i] + ox[i] + size[i]/2).toFixed(6)));
+                    updateCollider(g, cb.id, c => ({...c, low, high}), '编辑碰撞箱');
+                    refreshParts();
+                }),
+                toggleActiveCollider:guarded(function() {
+                    const g = activePart(), cb = this.activeCollider;
+                    if (g && cb) toggleColliderEnabled(g, cb.id);
+                    refreshParts();
+                }),
+                refitActiveCollider:guarded(function() {
+                    const g = activePart(), cb = this.activeCollider;
+                    if (g && cb) fitColliderFromSelection(g, cb.id);
+                }),
+                dupActiveCollider:guarded(function() {
+                    const g = activePart(), cb = this.activeCollider;
+                    if (g && cb) duplicateCollider(g, cb.id);
+                }),
+                delActiveCollider:guarded(function() {
+                    const g = activePart(), cb = this.activeCollider;
+                    if (g && cb) deleteCollider(g, cb.id);
+                }),
+                // Virtual handle mutations (hinge / coupler pivot / coupler contact)
+                commitPointAxis:guarded(function(prop, axisIdx, val) {
+                    const g = activePart();
+                    if (!g) return;
+                    syncRootSettings(g, '调整控制点位置', s => {
+                        const vec = [...s[prop]];
+                        vec[axisIdx] = val;
+                        return {...s, [prop]:vec};
+                    });
+                    refreshParts();
+                }),
+                pick:guarded(pickTool),
+                // Keyframe mutations
+                commitKfField:guarded(function(slot, val) {
+                    const g = activePart();
+                    if (!g || !this.activeKeyframe) return;
+                    const next = [...this.activeKeyframe];
+                    next[slot] = val;
+                    updateDoorKeyframe(g, this.kfIndex, next);
+                }),
+                // Reused instance pose mutations
+                previewPoseAxis(axisIdx, val) {
+                    const xyz = [...this.instancePose.xyz];
+                    xyz[axisIdx] = val;
+                    this.dockError = previewPosition(xyz);
+                },
+                abortPosePreview:abortPosition,
+                commitPose:guarded(function(patch) {
+                    const g = activePart();
+                    if (!g) return;
+                    const p = {...this.instancePose, ...patch};
+                    setPose(g, p.xyz, ordinal(FACINGS, p.facing), p.half, p.open);
+                    this.dockError = '';
+                }),
+                commitPoseAxis:guarded(function(axisIdx, val) {
+                    if (!Number.isInteger(val)) return;
+                    const xyz = [...this.instancePose.xyz];
+                    xyz[axisIdx] = val;
+                    this.commitPose({xyz});
+                }),
+                reuseActive:guarded(() => reuseRoot(activePart()?.uuid)),
+                detachActive:guarded(() => { const g = activePart(); if (g) detach(g); })
             },
             template:`<div class="hx-hud" v-show="visible">
               <div class="hx-modes" @pointerdown.stop @mousedown.stop @dblclick.stop>
                 <button :class="{'hx-current':mode==='assembly'}" @click="set('assembly')">装配</button>
-                <button :disabled="reused" :class="{'hx-current':mode==='edit' && !tool}" @click="set('edit')" :title="reused?'复用零件不可编辑，请编辑根零件':'编辑根零件几何与 UV'">编辑零件</button>
-                <button :disabled="reused" :class="{'hx-current':!!tool}" @click="properties" :title="reused?'复用零件不可改属性，请编辑根零件':'编辑根零件可视属性'">可视属性</button>
+                <button :disabled="reused" :class="{'hx-current':mode==='edit'}" @click="set('edit')" :title="reused?'复用零件不可编辑，请编辑根零件':'编辑根零件几何、UV 与随心导子项'">编辑零件</button>
                 <button :disabled="reused" :class="{'hx-current':mode==='anchor'}" @click="set('anchor')" :title="reused?'复用零件不可调基准，请编辑根零件':'调整根零件基准格'">调整基准</button>
                 <template v-if="reused">
-                    <small class="hx-cut">复用件 · 仅可移动</small>
+                    <small class="hx-cut">复用件</small>
                     <button @click="editRoot" title="切换到对应根零件进行模型与属性编辑"><i class="material-icons">edit</i>编辑根零件</button>
                 </template>
                 <template v-if="mode==='edit'">
-                    <small v-if="count>1" class="hx-cut">根零件 · 同步 {{ count-1 }} 个复用件</small>
-                    <button @click="toggle" :class="{'hx-current':dim}" title="淡化其他实例"><i class="material-icons">tonality</i></button>
+                    <div class="hx-op-wrap" title="未选中部件不透明度">
+                        <span>未选</span>
+                        <input type="range" min="0" max="1" step="0.05" :value="unselectedOpacity" @input="setUnselectedOpacity($event.target.value)">
+                        <b>{{ Math.round(unselectedOpacity*100) }}%</b>
+                    </div>
+                    <button @click="toggleGrid" :class="{'hx-current':showGrid}" title="显示 / 隐藏 13×13 基准参考网格"><i class="material-icons">grid_on</i></button>
+                    <button @click="toggleColliders" :class="{'hx-current':showColliders}" title="显示 / 隐藏当前零件碰撞箱"><i class="material-icons">crop_free</i></button>
+                    <button @click="toggleAnchors" :class="{'hx-current':showAnchors}" title="显示 / 隐藏整车基准格线框"><i class="material-icons">select_all</i></button>
+                    <button @click="toggleSurfacePreview" :class="{'hx-current':previewSurface}" title="预览玻璃透明与车灯发光效果（关闭以恢复原生建模选择）"><i class="material-icons">opacity</i></button>
                 </template>
                 <template v-else>
                     <small v-if="mode==='anchor'" class="hx-cut">基准 · {{ count }} 件</small>
@@ -3307,72 +4682,339 @@
                     <span v-if="error" class="hx-error">{{ error }}</span>
                 </template>
               </div>
-                <div v-if="tool" class="hx-visual" @pointerdown.stop @mousedown.stop @dblclick.stop>
-                    <div class="hx-visual-line">
-                        <button v-for="t in tools" :key="t.id" :class="{'hx-current':tool===t.id}" @click="choose(t.id)">
-                            <i class="material-icons">{{ t.icon }}</i>{{ t.name }}
-                        </button>
-                        <span class="hx-readout">{{ measure }}</span>
-                        <button @click="exit" title="关闭可视属性 · Esc"><i class="material-icons">close</i></button>
-                    </div>
-                    <div class="hx-visual-line" v-if="tool==='collision'">
-                        <button v-for="(label,k) in boxes" :key="k" :class="{'hx-current':values.collision===k}"
-                            @click="change('collision',k)">{{ label }}</button>
-                        <button :class="{'hx-current':picking}" @click="pick" title="点模型中的一块，按它的外框设置碰撞"><i class="material-icons">ads_click</i>点选贴合</button>
-                    </div>
-                    <div v-else-if="tool==='door' && values.role==='door'">
-                        <div class="hx-visual-line">
-                            <button v-for="(label,k) in doors" :key="k" :class="{'hx-current':values.motion===k}"
-                                @click="change('motion',k)">{{ label }}</button>
-                            <label>轴向
-                                <select :value="values.direction" @change="change('direction',$event.target.value)">
-                                    <option v-for="axis in directions" :value="axis" :key="axis">{{ axis.toUpperCase() }}</option>
-                                </select>
-                            </label>
-                            <button @click="reverse" title="反向"><i class="material-icons">swap_horiz</i></button>
-                            <button v-if="values.motion==='folding'" :class="{'hx-current':picking}" @click="pick"><i class="material-icons">ads_click</i>取门轴</button>
-                        </div>
-                        <div class="hx-visual-line">
-                            <button @click="play" :title="playing?'暂停':'播放开关门'"><i class="material-icons">{{playing?'pause':'play_arrow'}}</i></button>
-                            <button @click="seek(0)">关</button>
-                            <input type="range" min="0" max="1" step="0.001" :value="progress" @input="seek($event.target.value)" aria-label="车门开度">
-                            <button @click="seek(1)">开</button>
-                            <span class="hx-readout">{{Math.round(progress*100)}}% · {{values.ticks}} 刻</span>
-                        </div>
-                    </div>
-                    <div class="hx-visual-line" v-else-if="tool==='coupler' && values.role==='coupler'">
-                        <button :class="{'hx-current':point==='joint'}" @click="choosePoint('joint')">支点</button>
-                        <button :class="{'hx-current':point==='contact'}" @click="choosePoint('contact')">接触点</button>
-                        <button :class="{'hx-current':picking}" @click="pick"><i class="material-icons">ads_click</i>表面取点</button>
-                        <span>{{ values.profile }}</span>
-                    </div>
-                    <div v-else-if="tool==='surface'">
-                        <div class="hx-visual-line">
-                            <button v-for="(label,k) in layers" :key="k" :class="{'hx-current':values.layer===k}"
-                                @click="change('layer',k)">{{ label }}</button>
-                        </div>
-                        <div class="hx-visual-line" v-if="values.layer==='glass'">
-                            <span>不透明度</span>
-                            <input type="range" min="0.05" max="1" step="0.01" :value="values.opacity"
-                                @input="surface('opacity',+$event.target.value)" @change="surface('opacity',+$event.target.value,true)" aria-label="不透明度">
-                            <span class="hx-readout">{{ Math.round(values.opacity*100) }}%</span>
-                        </div>
-                        <div class="hx-visual-line">
-                            <select :value="values.lamp" @change="change('lamp',$event.target.value)" aria-label="灯光">
-                                <option v-for="(label,k) in lamps" :key="k" :value="k">{{ label }}</option>
-                            </select>
-                            <template v-if="values.lamp!=='off'">
-                                <input type="range" min="1" max="2.5" step="0.05" :value="values.intensity" aria-label="灯光强度"
-                                    @input="surface('intensity',+$event.target.value)" @change="surface('intensity',+$event.target.value,true)">
-                                <span class="hx-readout">{{ values.intensity.toFixed(2) }} ×</span>
-                            </template>
-                        </div>
-                    </div>
-                    <div v-else class="hx-visual-line">
-                        <button class="hx-current" @click="change('role',tool)">将 {{count}} 件设为{{tool==='door'?'车门':'车钩'}}</button>
-                    </div>
-                    <div class="hx-hint" :class="{'hx-alert':warning}">{{warning || hint}}</div>
-                </div>
+
+              <button v-if="dockContext && dockCollapsed" class="hx-dock-tab" @click="toggleDock" @pointerdown.stop @mousedown.stop title="展开随心导属性栏">
+                  <i class="material-icons">tune</i><span>随心导属性</span>
+              </button>
+              <div v-else-if="dockContext" class="hx-dock" :style="{width:dockWidth+'px'}" @pointerdown.stop @mousedown.stop @dblclick.stop>
+                  <div class="hx-dock-resize" :class="{'hx-dragging':!!dockResizing}" title="左右拖动调整属性栏宽度"
+                      @pointerdown.stop.prevent="startDockResize" @pointermove.stop="moveDockResize"
+                      @pointerup.stop="endDockResize" @pointercancel="dockResizing=null"></div>
+                  <div class="hx-dock-head">
+                      <b :class="dockTitleClass" :title="dockTitle">{{ dockTitle }}</b>
+                      <button @click="toggleDock" title="收起随心导属性栏"><i class="material-icons">chevron_right</i></button>
+                  </div>
+                  <div class="hx-dock-body">
+                      <div v-if="warning || dockError" class="hx-dock-notice hx-err">{{ warning || dockError }}</div>
+                      <div v-if="picking" class="hx-dock-notice">{{ pickHint }}</div>
+
+                      <!-- Context 1: Reused Instance -->
+                      <template v-if="dockContext==='reused'">
+                          <div class="hx-dock-notice">
+                              <span class="hx-clip">复用件不可改模型 · 根：{{ activeRootName }}</span>
+                              <button class="hx-link" @click="editRoot">编辑根</button>
+                          </div>
+                          <div class="hx-dock-sec">
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">位置</span>
+                                  <div class="hx-dock-triple">
+                                      <hx-number v-for="(v,i) in instancePose.xyz" :key="'r'+i" :axis="axes[i]" :label="'位置 '+axes[i]"
+                                          :value="v" :integer="true" :step="1"
+                                          @preview="previewPoseAxis(i,$event)" @abort="abortPosePreview" @commit="commitPoseAxis(i,$event)" @invalid="dockError=$event"/>
+                                  </div>
+                              </div>
+                              <div class="hx-dock-row" v-if="canRotate">
+                                  <span class="hx-dock-lbl">朝向</span>
+                                  <div class="hx-pills">
+                                      <button v-for="f in facings" :key="f" :class="{'hx-current':instancePose.facing===f}" @click="commitPose({facing:f})">{{ facingLabels[f] }}</button>
+                                  </div>
+                              </div>
+                              <div class="hx-dock-row" v-if="canFlip">
+                                  <span class="hx-dock-lbl">安装</span>
+                                  <div class="hx-pills">
+                                      <button :class="{'hx-current':instancePose.half==='bottom'}" @click="commitPose({half:'bottom'})">底部·正装</button>
+                                      <button :class="{'hx-current':instancePose.half==='top'}" @click="commitPose({half:'top'})">顶部·翻转</button>
+                                  </div>
+                              </div>
+                              <div class="hx-dock-row" v-if="partSettings.role==='door'">
+                                  <span class="hx-dock-lbl">初始</span>
+                                  <div class="hx-pills">
+                                      <button :class="{'hx-current':!instancePose.open}" @click="commitPose({open:false})">关闭</button>
+                                      <button :class="{'hx-cyan':instancePose.open}" @click="commitPose({open:true})">打开</button>
+                                  </div>
+                              </div>
+                          </div>
+                          <div class="hx-dock-sec">
+                              <div class="hx-pills">
+                                  <button @click="reuseActive"><i class="material-icons">add</i>再复用</button>
+                                  <button @click="detachActive"><i class="material-icons">link_off</i>独立为根</button>
+                              </div>
+                          </div>
+                      </template>
+
+                      <!-- Context 2: Collider Edit -->
+                      <template v-else-if="dockContext==='collider' && activeCollider">
+                          <div class="hx-dock-sec">
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">中心</span>
+                                  <div class="hx-dock-triple">
+                                      <hx-number v-for="(v,i) in activeCollider.center" :key="'cc'+i" :axis="axes[i]" :label="'中心 '+axes[i]"
+                                          :value="v" :step="0.0625" :min="-12" :max="13" @commit="commitColliderAxis('center',i,$event)" @invalid="dockError=$event"/>
+                                  </div>
+                              </div>
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">尺寸</span>
+                                  <div class="hx-dock-triple">
+                                      <hx-number v-for="(v,i) in activeCollider.size" :key="'cs'+i" :axis="axes[i]" :label="'尺寸 '+axes[i]"
+                                          :value="v" :step="0.0625" :min="0.0625" :max="25" @commit="commitColliderAxis('size',i,$event)" @invalid="dockError=$event"/>
+                                  </div>
+                              </div>
+                          </div>
+                          <div class="hx-dock-sec">
+                              <div class="hx-pills">
+                                  <button :class="{'hx-current':activeCollider.enabled}" @click="toggleActiveCollider">{{ activeCollider.enabled ? '已启用' : '已禁用' }}</button>
+                                  <button :class="{'hx-cyan':picking}" @click="pick" title="在视口点击一个模型按其外框贴合"><i class="material-icons">ads_click</i>点选贴合</button>
+                              </div>
+                              <div class="hx-pills">
+                                  <button @click="refitActiveCollider" title="按当前模型自动贴合">重新贴合</button>
+                                  <button @click="dupActiveCollider">复制</button>
+                                  <button class="hx-dock-danger" @click="delActiveCollider">删除</button>
+                              </div>
+                              <button class="hx-dock-done" @click="exitSub">完成碰撞箱编辑 (Esc)</button>
+                          </div>
+                          <div class="hx-dock-hint">在 3D 视口拖六个面心方块拉伸，拖中心或三轴移动（默认 1/16 格，Ctrl 0.1，Shift 0.01）。</div>
+                      </template>
+
+                      <!-- Context 3: Folding Door Hinge / Coupler Pivot / Coupler Contact -->
+                      <template v-else-if="dockContext==='hinge' || dockContext==='coupler_pivot' || dockContext==='coupler_contact'">
+                          <div class="hx-dock-sec">
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">位置</span>
+                                  <div class="hx-dock-triple">
+                                      <hx-number v-for="(v,i) in partSettings[dockContext==='hinge'?'pivot':dockContext==='coupler_pivot'?'joint':'contact']"
+                                          :key="'pt'+i" :axis="axes[i]" :label="'位置 '+axes[i]" :value="v" :step="0.0625" :min="-16" :max="16"
+                                          @commit="commitPointAxis(dockContext==='hinge'?'pivot':dockContext==='coupler_pivot'?'joint':'contact',i,$event)" @invalid="dockError=$event"/>
+                                  </div>
+                              </div>
+                              <div class="hx-pills">
+                                  <button :class="{'hx-cyan':picking}" @click="pick"><i class="material-icons">ads_click</i>表面取点</button>
+                                  <button v-if="dockContext==='coupler_pivot'" class="hx-outline" @click="editCouplerHandle('coupler_contact')">切接触面</button>
+                                  <button v-if="dockContext==='coupler_contact'" class="hx-outline" @click="editCouplerHandle('coupler_pivot')">切车钩轴</button>
+                              </div>
+                              <button class="hx-dock-done" @click="exitSub">完成编辑 (Esc)</button>
+                          </div>
+                          <div class="hx-dock-hint">直接在 3D 视口拖动三轴箭头或点「表面取点」定位。</div>
+                      </template>
+
+                      <!-- Context 4: Door Keyframe Edit -->
+                      <template v-else-if="dockContext==='keyframe' && activeKeyframe">
+                          <div class="hx-dock-sec">
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">位置</span>
+                                  <div class="hx-dock-triple">
+                                      <hx-number v-for="i in [0,1,2]" :key="'kfp'+i" :axis="axes[i]" :label="'帧位置 '+axes[i]"
+                                          :value="activeKeyframe[1+i]" :step="0.0625" :min="-16" :max="16"
+                                          @commit="commitKfField(1+i,$event)" @invalid="dockError=$event"/>
+                                  </div>
+                              </div>
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">旋转</span>
+                                  <div class="hx-dock-triple">
+                                      <hx-number v-for="i in [0,1,2]" :key="'kfr'+i" :axis="axes[i]" :label="'帧旋转 '+axes[i]"
+                                          :value="activeKeyframe[4+i]" :step="5" :min="-720" :max="720" unit="°"
+                                          @commit="commitKfField(4+i,$event)" @invalid="dockError=$event"/>
+                                  </div>
+                              </div>
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">时间</span>
+                                  <hx-number :value="activeKeyframe[0]" label="关键帧时间" :step="0.05" :min="0" :max="1"
+                                      @commit="commitKfField(0,$event)" @invalid="dockError=$event" style="flex:1"/>
+                              </div>
+                          </div>
+                          <div class="hx-dock-sec">
+                              <div class="hx-pills">
+                                  <button class="hx-outline" @click="editKf(kfIndex===0 ? keyframes.length-1 : 0)">{{ kfIndex===0 ? '切结束帧' : '切起始帧' }}</button>
+                                  <button v-if="keyframes.length>2" class="hx-dock-danger" @click="delKf">删除此帧</button>
+                              </div>
+                              <button class="hx-dock-done" @click="exitSub">完成关键帧编辑 (Esc)</button>
+                          </div>
+                      </template>
+
+                      <!-- Context 5: Child Sub-part Appearance Override -->
+                      <template v-else-if="dockContext==='child' && childSurface">
+                          <div class="hx-dock-notice">
+                              <span class="hx-clip">{{ childSurface.hasOverride ? '已为该子部件单独覆写外观' : '当前继承根零件外观' }}</span>
+                              <button v-if="childSurface.hasOverride" class="hx-link" @click="resetChildSurface">恢复继承</button>
+                          </div>
+                          <div class="hx-dock-sec">
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">材质</span>
+                                  <div class="hx-pills">
+                                      <button v-for="l in layers" :key="l.id"
+                                          :class="childSurface.layer===l.id ? (l.id==='glass'?'hx-cyan':'hx-current') : ''"
+                                          @click="setChildLayer(l.id)">{{ l.label }}</button>
+                                  </div>
+                              </div>
+                              <div class="hx-dock-slider" v-if="childSurface.layer==='glass'">
+                                  <span class="hx-dock-lbl">透明</span>
+                                  <input type="range" min="0.05" max="1" step="0.01" :value="childSurface.opacity"
+                                      @change="commitChildNumber('opacity',+$event.target.value)">
+                                  <hx-number :value="childSurface.opacity" label="玻璃透明度" :step="0.05" :min="0.05" :max="1"
+                                      @commit="commitChildNumber('opacity',$event)"/>
+                              </div>
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">车灯</span>
+                                  <div class="hx-pills">
+                                      <button v-for="m in lamps" :key="m.id"
+                                          :class="childSurface.lamp===m.id ? (m.id==='taillight'?'hx-axis-x':m.id==='off'?'hx-current':'hx-cyan') : ''"
+                                          @click="setChildLamp(m.id)">{{ m.label }}</button>
+                                  </div>
+                              </div>
+                              <div class="hx-dock-slider" v-if="childSurface.lamp!=='off'">
+                                  <span class="hx-dock-lbl">亮度</span>
+                                  <input type="range" min="1" max="2.5" step="0.05" :value="childSurface.intensity"
+                                      @change="commitChildNumber('intensity',+$event.target.value)">
+                                  <hx-number :value="childSurface.intensity" label="车灯亮度" :step="0.1" :min="1" :max="2.5"
+                                      @commit="commitChildNumber('intensity',$event)"/>
+                              </div>
+                          </div>
+                          <div class="hx-dock-sec">
+                              <div class="hx-pills">
+                                  <button @click="fitChildBox"><i class="material-icons">fit_screen</i>按此子件贴合碰撞箱</button>
+                              </div>
+                              <button @click="exitSub">返回根零件属性</button>
+                          </div>
+                      </template>
+
+                      <!-- Context 6: Registered Root Part -->
+                      <template v-else-if="dockContext==='root'">
+                          <div v-if="reusedCount" class="hx-dock-notice">根零件 · 修改同步 {{ reusedCount }} 个复用件 · Ctrl+Z 撤销</div>
+                          <div class="hx-dock-sec">
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">类型</span>
+                                  <div class="hx-pills">
+                                      <button v-for="r in roles" :key="r.id"
+                                          :class="partSettings.role===r.id ? (r.id==='static'?'hx-current':'hx-cyan') : ''"
+                                          @click="setRole(r.id)">{{ r.label }}</button>
+                                  </div>
+                              </div>
+                              <!-- Door controls -->
+                              <template v-if="partSettings.role==='door'">
+                                  <div class="hx-pills">
+                                      <button v-for="m in motions" :key="m.id" :class="{'hx-cyan':partSettings.motion===m.id}" @click="setMotion(m.id)">{{ m.label }}</button>
+                                  </div>
+                                  <div class="hx-dock-row" v-if="partSettings.motion==='plug'">
+                                      <span class="hx-dock-lbl">外移</span>
+                                      <div class="hx-pills">
+                                          <button v-for="d in directions" :key="'o'+d" :class="axisClass(d, partSettings.outward)" @click="setOutward(d)">{{ d.toUpperCase() }}</button>
+                                      </div>
+                                  </div>
+                                  <div class="hx-dock-row">
+                                      <span class="hx-dock-lbl">{{ partSettings.motion==='plug'?'平移':partSettings.motion==='folding'?'旋转':'方向' }}</span>
+                                      <div class="hx-pills">
+                                          <button v-for="d in directions" :key="'d'+d"
+                                              :class="axisClass(d, partSettings.direction, partSettings.motion==='plug'?partSettings.outward:null)"
+                                              @click="setDirection(d)">{{ d.toUpperCase() }}</button>
+                                      </div>
+                                  </div>
+                                  <div class="hx-pills" v-if="partSettings.motion==='folding'">
+                                      <button class="hx-outline" @click="editHinge"><i class="material-icons">sync</i>编辑门轴位置</button>
+                                  </div>
+                                  <div class="hx-dock-slider">
+                                      <button @click="play" :title="doorPlaying?'暂停预览':'播放开关门预览'"><i class="material-icons">{{ doorPlaying?'pause':'play_arrow' }}</i></button>
+                                      <input type="range" min="0" max="1" step="0.005" :value="doorProgress" @input="seek($event.target.value)" aria-label="车门进度">
+                                      <hx-number :value="partSettings.ticks" label="开门时长" :integer="true" :step="1" :min="2" :max="200" unit="t" @commit="setTicks($event)"/>
+                                  </div>
+                                  <div class="hx-pills">
+                                      <button :class="{'hx-kf-active':kfIndex===0}" @click="editKf(0)">起始帧</button>
+                                      <button :class="{'hx-kf-active':kfIndex===keyframes.length-1}" @click="editKf(keyframes.length-1)">结束帧</button>
+                                      <button @click="addKf" title="在当前进度添加中间关键帧" style="flex:0 0 38px">+帧</button>
+                                      <button v-if="keyframes.length>2" class="hx-dock-danger" @click="delKf" title="删除末尾关键帧" style="flex:0 0 26px"><i class="material-icons">delete</i></button>
+                                  </div>
+                                  <div v-if="intermediateFrames.length" class="hx-dock-row">
+                                      <span class="hx-dock-lbl">中间帧</span>
+                                      <div class="hx-dock-kf-list">
+                                          <button v-for="f in intermediateFrames" :key="f.index"
+                                              :class="{'hx-kf-active':kfIndex===f.index}" @click="editKf(f.index)">{{ f.pct }}%</button>
+                                      </div>
+                                  </div>
+                              </template>
+                              <!-- Coupler controls -->
+                              <template v-else-if="partSettings.role==='coupler'">
+                                  <div class="hx-dock-row">
+                                      <input v-if="editingCouplerId" class="hx-dock-input hx-coupler-in" v-model="couplerIdDraft"
+                                          @blur="commitCustomCoupler" @keydown.stop @keydown.enter.prevent="commitCustomCoupler" @keydown.esc.prevent="editingCouplerId=false">
+                                      <button v-else class="hx-wide" style="flex:1;background:var(--color-button)" @click="cycleCoupler" :title="'点击循环切换车钩型号 ('+partSettings.profile+')'">
+                                          类型：{{ couplerPresetLabel }}
+                                      </button>
+                                      <button class="hx-outline" style="padding:0 6px;border:1px solid #1593b0;color:#15aabf"
+                                          @click="editingCouplerId ? commitCustomCoupler() : startCustomCoupler()">{{ editingCouplerId ? '确定' : '自定' }}</button>
+                                  </div>
+                                  <div class="hx-dock-row">
+                                      <span class="hx-dock-lbl">朝向</span>
+                                      <div class="hx-pills">
+                                          <button v-for="f in facings" :key="'cf'+f" :class="{'hx-current':couplerFacing===f}" @click="setCouplerFacing(f)">{{ facingLabels[f] }}</button>
+                                      </div>
+                                  </div>
+                                  <div class="hx-pills">
+                                      <button class="hx-outline" @click="editCouplerHandle('coupler_pivot')">编辑车钩轴</button>
+                                      <button class="hx-outline" @click="editCouplerHandle('coupler_contact')">编辑接触面</button>
+                                  </div>
+                                  <div class="hx-dock-row">
+                                      <span class="hx-dock-lbl">伸长</span>
+                                      <hx-number :value="partSettings.reach" label="最大伸长" :step="0.05" :min="0" :max="4" unit="格"
+                                          @commit="setReach($event)" style="flex:1"/>
+                                  </div>
+                              </template>
+                          </div>
+
+                          <!-- Appearance: Render Layer & Lamp -->
+                          <div class="hx-dock-sec">
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">材质</span>
+                                  <div class="hx-pills">
+                                      <button v-for="l in layers" :key="'rl'+l.id"
+                                          :class="partSettings.layer===l.id ? (l.id==='glass'?'hx-cyan':'hx-current') : ''"
+                                          @click="setRootLayer(l.id)">{{ l.label }}</button>
+                                  </div>
+                              </div>
+                              <div class="hx-dock-slider" v-if="partSettings.layer==='glass'">
+                                  <span class="hx-dock-lbl">透明</span>
+                                  <input type="range" min="0.05" max="1" step="0.01" :value="partSettings.opacity"
+                                      @input="previewRootSurface('opacity',+$event.target.value)"
+                                      @change="commitRootSurface('opacity',+$event.target.value)">
+                                  <hx-number :value="partSettings.opacity" label="玻璃透明度" :step="0.05" :min="0.05" :max="1"
+                                      @preview="previewRootSurface('opacity',$event)" @commit="commitRootSurface('opacity',$event)"/>
+                              </div>
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">车灯</span>
+                                  <div class="hx-pills">
+                                      <button v-for="m in lamps" :key="'rm'+m.id"
+                                          :class="partSettings.lamp===m.id ? (m.id==='taillight'?'hx-axis-x':m.id==='off'?'hx-current':'hx-cyan') : ''"
+                                          @click="setRootLamp(m.id)">{{ m.label }}</button>
+                                  </div>
+                              </div>
+                              <div class="hx-dock-slider" v-if="partSettings.lamp!=='off'">
+                                  <span class="hx-dock-lbl">亮度</span>
+                                  <input type="range" min="1" max="2.5" step="0.05" :value="partSettings.intensity"
+                                      @input="previewRootSurface('intensity',+$event.target.value)"
+                                      @change="commitRootSurface('intensity',+$event.target.value)">
+                                  <hx-number :value="partSettings.intensity" label="车灯亮度" :step="0.1" :min="1" :max="2.5"
+                                      @preview="previewRootSurface('intensity',$event)" @commit="commitRootSurface('intensity',$event)"/>
+                              </div>
+                          </div>
+
+                          <!-- Anchor & Placement Permissions -->
+                          <div class="hx-dock-sec">
+                              <div class="hx-dock-sec-title">
+                                  <span>基准格与放置</span>
+                                  <button class="hx-link" @click="set('anchor')" style="height:18px;padding:0 4px">视口调整基准</button>
+                              </div>
+                              <div class="hx-dock-row">
+                                  <span class="hx-dock-lbl">基准</span>
+                                  <div class="hx-dock-triple">
+                                      <hx-number v-for="(v,i) in anchorXyz" :key="'ax'+i" :axis="axes[i]" :label="'基准格 '+axes[i]"
+                                          :value="v" :integer="true" :step="1" @commit="commitAnchorAxis(i,$event)" @invalid="dockError=$event"/>
+                                  </div>
+                              </div>
+                              <div class="hx-pills">
+                                  <button :class="{'hx-current':partSettings.allowRotate!==false}" @click="togglePerm('allowRotate')">允许旋转</button>
+                                  <button :class="{'hx-current':partSettings.allowFlip!==false}" @click="togglePerm('allowFlip')">允许翻转</button>
+                              </div>
+                          </div>
+                      </template>
+                  </div>
+              </div>
             </div>`
         }).$mount();
         document.getElementById('preview').append(strip.$el);
@@ -3421,17 +5063,24 @@
     }
     const markerEvents = ['finished_edit','undo','redo','select_project','select_mode'];
     if (typeof Blockbench === 'undefined') {
-        module.exports = {Assets, PartMesh, collectMesh, archive, plan, settings, cellOf, yawOf};
+        module.exports = {
+            Assets, PartMesh, collectMesh, archive, plan, settings, cellOf, yawOf,
+            collisionBox, collisionBoxes, proxies, oriented, buildPresetFrames, sampleDoor,
+            effectiveSurface, alignCouplerFacing, COUPLER_PRESETS
+        };
         return;
     }
     const actions = [];
-    let property;
+    let property, surfaceProps = [];
     BBPlugin.register(ID, {
-        title:'和谐 · 随心导装配', author:'HeXie', icon:'view_in_ar', version:'0.4.0',
-        description:'用 Blockbench 模型定义随心导零件，复制装配并导出带贴图的 CRH 单车蓝图。',
+        title:'和谐 · 随心导装配', author:'HeXie', icon:'view_in_ar', version:'0.5.0',
+        description:'用 Blockbench 模型定义随心导零件，左侧复用/根零件双大纲协同装配，导出带贴图、多碰撞箱与子部件材质的 CRH 单车蓝图。',
         variant:'desktop', min_version:'5.2.0',
         onload() {
             property = new Property(Group,'string','hexie_part',{exposed:false,condition:{formats:['free']}});
+            surfaceProps = [Group, Cube, Mesh].map(Type =>
+                new Property(Type,'string','hexie_surface',{exposed:false,condition:{formats:['free']}})
+            );
             for (const event of markerEvents) Blockbench.on(event,refreshAnchors);
             function action(key,name,icon,click,condition = () => !!Project && Format.id === 'free' && Modes.edit) {
                 const item = new Action(ID+'_'+key,{name,icon,category:'tools',click:guarded(click),condition});
@@ -3442,13 +5091,16 @@
                 newProject(Formats.free);
                 Project.name = '随心导装配体';
                 setLeftTab('hexie');
-                Blockbench.showQuickMessage('在左侧「随心导」标签页下栏新建或导入注册零件',5000);
+                Blockbench.showQuickMessage('在左侧「随心导」标签页下栏新建或导入根零件',5000);
             }, () => true);
-            action('blank','新建注册零件…','add',newPart);
-            action('import','导入模型为注册零件…','file_open',importPart);
+            action('blank','新建注册根零件…','add',newPart);
+            action('import','导入模型为注册根零件…','file_open',importPart);
             action('edit','定义 / 编辑零件…','tune',configure);
             action('place','放置 / 阵列复用…','view_module',place);
             const focused = () => !!Project && Modes.edit && !!activePart();
+            const focusedRoot = () => focused() && !isReused(activePart());
+            action('add_collider','添加 1×1 碰撞箱','check_box_outline_blank',()=>addColliderToRoot(activePart(),false),focusedRoot);
+            action('fit_collider','自动贴合碰撞箱','fit_screen',()=>fitColliderFromSelection(activePart()),focusedRoot);
             action('reuse','复用当前零件','add_circle_outline',()=>reuseRoot(activePart()?.uuid),focused);
             action('copy','复制当前实例','content_copy',copyInstance,focused);
             action('paste','粘贴复用实例','content_paste',pasteInstance,()=>focused() && !!view().clipboard);
@@ -3457,6 +5109,7 @@
             action('pose','当前实例位置与朝向','place',()=>openInspector(activePart(),'instance'),focused);
             action('anchors','显示 / 隐藏基准格','select_all',() => {
                 showAnchors = !showAnchors;
+                if (strip) strip.showAnchors = showAnchors;
                 refreshAnchors();
                 Blockbench.showQuickMessage(showAnchors ? '青色线框表示随心导基准格' : '已隐藏基准格');
             });
@@ -3480,6 +5133,7 @@
             MenuBar.removeAction('tools.'+ID);
             for (const item of actions.splice(0)) item.delete();
             property.delete();
+            for (const sp of surfaceProps.splice(0)) sp.delete();
         }
     });
 })();
