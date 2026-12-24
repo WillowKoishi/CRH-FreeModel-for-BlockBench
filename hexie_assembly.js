@@ -2769,9 +2769,11 @@
             .hx-modes .hx-op-wrap input[type=range] { width:56px; height:14px; accent-color:var(--color-accent); cursor:pointer; }
             .hx-modes .hx-op-wrap b { min-width:28px; text-align:right; color:var(--color-text); font-weight:500; font-variant-numeric:tabular-nums; }
             /* Native right-sidebar inspector panel attached as a tab alongside Transform / Element */
-            #panel_hexie_inspector { display:flex; flex-direction:column; min-height:0; min-width:0; overflow:hidden; }
-            .hx-right-slot { display:flex; flex-direction:column; flex:1 1 0px; min-height:0; min-width:0;
-                color:var(--color-text); font-size:12px; box-sizing:border-box; overflow:hidden; }
+            #panel_hexie_inspector { display:flex; flex-direction:column; flex:1 1 auto; min-width:0; overflow-y:auto; overflow-x:hidden; }
+            .panel_container.fixed_height > #panel_hexie_inspector,
+            .panel_container.floating > #panel_hexie_inspector { flex:1 1 0px; min-height:0; overflow-y:auto; overflow-x:hidden; }
+            #panel_hexie_inspector .hx-right-slot { display:flex; flex-direction:column; flex:0 0 auto; width:100%; min-width:0;
+                color:var(--color-text); font-size:12px; box-sizing:border-box; }
             .hx-right-slot * { box-sizing:border-box; }
             .hx-dock-head { display:flex; align-items:center; gap:4px; padding:4px 8px; flex:none;
                 background:color-mix(in srgb,var(--color-back) 65%,var(--color-ui)); border-bottom:1px solid var(--color-border); }
@@ -2779,7 +2781,7 @@
             .hx-dock-head b.hx-t-door { color:#15aabf; }
             .hx-dock-head b.hx-t-box { color:#e59922; }
             .hx-dock-head b.hx-t-pivot { color:#9c6ade; }
-            .hx-dock-body { flex:1 1 0px; min-height:0; overflow-y:auto; overflow-x:hidden; padding:6px 8px; display:flex; flex-direction:column; gap:6px; }
+            .hx-dock-body { display:flex; flex-direction:column; gap:6px; padding:6px 8px; min-width:0; }
             .hx-dock-sec { display:flex; flex-direction:column; gap:4px; padding-top:5px; border-top:1px solid var(--color-border); min-width:0; }
             .hx-dock-sec:first-child { border-top:0; padding-top:0; }
             .hx-dock-sec-title { display:flex; align-items:center; justify-content:space-between; font-size:11px; font-weight:600; color:var(--color-subtle_text); }
